@@ -94,6 +94,11 @@ Eden 또는 Ryubing을 포터블/격리 프로파일로 실행할 때는 에뮬�
     staging/               깨끗한 원본 기반 빌드 작업장
     layeredfs/<TITLE_ID>/romfs/
     layeredfs/<TITLE_ID>/exefs/main (선택적)
+    layeredfs/<TITLE_ID>/exefs/<BUILD_ID>.ips (선택적; 코드 몇 바이트만 바꾸는 패치. 예: 소프트웨어 키보드로
+                           입력한 한글 이름을 게임 검증 함수가 거부할 때 거부 분기를 nop 처리. 공용
+                           `platforms/nsw/tools/nso_ips.py build <main> --patch ADDR:ORIG:NEW`가 원본 바이트 guard를
+                           확인하고 IPS32 + JSON 보고서를 만든다. 업데이트가 있으면 업데이트의 main 기준. 사례:
+                           Kirameki Nurse Diary `_work/01009F1023506000/NAME_INPUT_BYPASS_HANDOFF.md`)
   50_test/
     TEST_LOG.md
     screenshots/

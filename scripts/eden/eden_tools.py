@@ -13,7 +13,7 @@
           candidate_dir holds romfs/ and optionally exefs/. Real copies into <load>/<tid>/.staging_<name>, hash-checked,
           every other entry for this TID moved to <retire_dir>, then an atomic rename. Asserts exactly one entry. No deletes.
 
-Env overrides: EDEN_MCP_EXE, EDEN_CONFIG_FILE, EDEN_SESSIONS_ROOT, EDEN_MAX_SESSIONS (default 8), HOLD (button ms).
+Env overrides: MCP_COMMAND (JSON argv; broker/call then serve any stdio MCP server, e.g. ryubing-mcp), EDEN_MCP_EXE, EDEN_CONFIG_FILE, EDEN_SESSIONS_ROOT, EDEN_MAX_SESSIONS (default 8), HOLD (button ms).
 The broker writes <workdir>/r/READY.json when connected. Stop the broker with: call <workdir> __quit__ {}.
 Stop a game with eden_stop (not eden_stop_session) so the session stays registered.
 Software keyboard applet (name entry): while it is open the render-surface screenshot fails/times out, and pad/touch ops
@@ -39,7 +39,10 @@ def broker(workdir, log=None):
     env = dict(os.environ, EDEN_CONFIG_FILE=CONFIG, EDEN_MAX_SESSIONS=os.environ.get('EDEN_MAX_SESSIONS', '8'))
 
     async def main():
-        async with stdio_client(StdioServerParameters(command=EXE, args=[], env=env), errlog=logf) as (rd, wr):
+        # MCP_COMMAND (JSON list) reuses this broker for another stdio MCP server, e.g. ryubing-mcp:
+        # MCP_COMMAND='["node","D:/workspace/____personal____/ryubing-mcp/dist/index.js"]' RYUBING_MCP_CONFIG=<json>
+        cmd = json.loads(os.environ['MCP_COMMAND']) if os.environ.get('MCP_COMMAND') else [EXE]
+        async with stdio_client(StdioServerParameters(command=cmd[0], args=cmd[1:], env=env), errlog=logf) as (rd, wr):
             async with ClientSession(rd, wr) as s:
                 await s.initialize()
                 tools = (await s.list_tools()).tools

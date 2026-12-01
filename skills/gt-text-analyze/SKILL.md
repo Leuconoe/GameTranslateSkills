@@ -37,6 +37,22 @@ description: "Text branch analysis for game localization: inventory every text s
    분리해 TEXT_ANALYSIS.md에 기록한다. 이미지 안의 텍스트는 image-analyze 입력으로
    넘기고 텍스트 manifest에 중복 등록하지 않는다.
 
+## 알려진 커버리지 함정 (실증)
+
+- **DB 바이너리의 고정 길이 inline 필드**: 테이블 추출기(문자열 풀·포인터 기반)는 레코드 안 NUL 종료 `char[N]`
+  필드(몬스터·아이템 이름 등)를 놓친다. 런타임에서야 드러나므로, 레코드 stride 안의 원문 언어 바이트를 스캔해
+  manifest에 없는 문자열을 찾고 엔진 adapter의 inline 필드 옵션으로 추가한다(길이 한도는 바이트 기준).
+- **exefs 문자열 인코딩 혼재**: 한 실행 파일에 UTF-8과 cp932(레거시) 문자열이 함께 있을 수 있다. 두 인코딩 모두
+  스캔한다. 참조 스캐너는 아키텍처마다 다르다(A32 `LDR/ADD PC` + `R_ARM_RELATIVE` vs AArch64 `ADRP/ADD`;
+  `platforms/nsw/tools/nso_strings.py`). 확인창·세이브 덮어쓰기 문구가 흔히 여기에 있다.
+- **바이너리 오독 행**: 레거시 인코딩 스캔은 데이터 바이트를 짧은 문자열(`鰊0` `デ[` `點`)로 읽는다.
+  `bulk_tool.py suspect`로 목록을 보고 검토 후 `--mark`(notes `extract_only;suspect`, 원문 바이트 유지)한다.
+- **화자명 바이트 잘림**: 백로그·세이브가 이름을 고정 바이트 수(예: 15바이트)로 자르면 UTF-8 한글이 중간에서
+  깨진다. exefs 절단 루틴 또는 런타임 백로그로 확인한다. 해당되면 화자 행은 3바이트 문자만 쓴다
+  (공백 → U+2002, ASCII → 전각) 그리고 폰트에 U+2002 글리프를 넣는다(보통 공백 글리프 복사).
+- **폰트 리맵 엔진**(한글을 레거시 코드 슬롯에 매핑): 번역 가능 문자 집합을 TEXT_ANALYSIS.md에 적고
+  `check --charset ksx1001`을 RESUME 명령에 넣는다(`gt-text-qa` 폰트 슬롯 리맵).
+
 ## 산출물
 
 - 30_translation/text/TEXT_ANALYSIS.md

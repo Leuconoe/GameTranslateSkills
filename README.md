@@ -19,7 +19,7 @@
 | 작업 경계 | 모든 산출물은 `<타이틀 루트>/_work/<프로젝트 ID>/` 안. 워크스페이스 루트 파일·비슷한 이름의 최상위 폴더·공용 임시 폴더 금지, 타이틀 폴더는 Title ID로 찾아 재사용 |
 | 상태 폴더 | `_titles/_waitng`(대기) → **`_working`(작업 중, 시작·재개 시 이동)** → `_complete`(릴리스 완료) / `_hold`(보류). Steam/PC 설치 폴더는 옮기지 않음 |
 | 안전 | 확인할 수 없으면 `WARN`/`BLOCKED`로 멈춤(fail-closed). 정리는 계획 → 승인 → 복구 가능한 휴지통 |
-| 릴리스 | `<타이틀 루트>/_release/<한국어 제목> - <Title ID>.zip` + 7항목 `RELEASE_NOTES.md`(`npm run release:notes`). 4GiB 이상 파일은 Zip64와 exFAT 안내가 자동으로 붙음 |
+| 릴리스 | `<타이틀 루트>/_release/<한국어 제목> - <Title ID> - <패치 버전>.zip` + 7항목 `RELEASE_NOTES.md`(`npm run release:notes`). 4GiB 이상 파일은 Zip64와 exFAT 안내가 자동으로 붙음 |
 
 ## 브랜치 기반 워크플로우
 
@@ -138,13 +138,13 @@ npm run project:new -- --titles-root '<작업루트>\_titles' --game-folder '_wo
 # 작업 전 하네스 초기화 / 같은 작업 재실행 전 재사용 조회 (REUSE면 다시 만들지 않음)
 npm run project:artifacts -- --project-root '<타이틀 루트>\_work\<TITLE_ID>' --init
 npm run project:artifacts -- --project-root '<타이틀 루트>\_work\<TITLE_ID>' --reuse-check --producer '<도구>' --reproduce-command '<명령>'
-# 빌드 생성·패치 생성 → <타이틀 루트>\_release\<한국어 제목> - <TITLE_ID>.zip
+# 빌드 생성·패치 생성 → <타이틀 루트>\_release\<한국어 제목> - <TITLE_ID> - <패치 버전>.zip
 npm run release:package:nsw -- --project-root '<타이틀 루트>\_work\<TITLE_ID>'
 npm run release:validate:nsw -- --project-root '<타이틀 루트>\_work\<TITLE_ID>'
 ```
 
 릴리스 산출물은 타이틀 루트의 `_release\`(`_work\` 옆)에 둔다(ZIP, `RELEASE_NOTES.md`, `INSTALL.md`, `SHA256SUMS.txt`,
-`RELEASE_PACKAGE.json`, `screenshots\`, `superseded\`). ZIP 이름은 기본 `<한국어 제목> - <BASE_TITLE_ID>.zip`이다(예: `지뢰계 마법소녀 사쿠라 - 01006D202294E000.zip`). 한국어 제목은 `--korean-title` → 타이틀 루트의 빈 한국어 라벨 폴더(`<타이틀 루트>/<한국어 제목>/`, `_work` 옆) → `PROJECT.md`의 `- Korean title:` 순서로 정하고, 어느 것도 없으면 패키징하지 않는다(fail closed). `[Title ID]` 표기·Windows 금지 문자(`\ / : * ? " < > |`)·제어 문자는 지우고 `~ ∬ ,` 같은 나머지 문자는 그대로 둔다. Title ID 접미사는 필수이며 검증기가 프로젝트 Title ID와 대조한다. 예전 `<BASE_TITLE_ID>.zip`은 `--legacy-name`을 명시할 때만 쓴다.
+`RELEASE_PACKAGE.json`, `screenshots\`, `superseded\`). ZIP 이름은 기본 `<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip`이다(예: `지뢰계 마법소녀 사쿠라 - 01006D202294E000 - v0.0.1.zip`). 한국어 제목은 `--korean-title` → 타이틀 루트의 빈 한국어 라벨 폴더(`<타이틀 루트>/<한국어 제목>/`, `_work` 옆) → `PROJECT.md`의 `- Korean title:` 순서로 정하고, 어느 것도 없으면 패키징하지 않는다(fail closed). `[Title ID]` 표기·Windows 금지 문자(`\ / : * ? " < > |`)·제어 문자는 지우고 `~ ∬ ,` 같은 나머지 문자는 그대로 둔다. Title ID 접미사는 필수이며 검증기가 프로젝트 Title ID와 대조한다. 예전 `<BASE_TITLE_ID>.zip`은 `--legacy-name`을 명시할 때만 쓴다.
 내용이 같은 기존 ZIP은 새 이름으로 바뀌고, 내용이 다르면 `--replace` 없이는 교체하지 않으며, 교체된 ZIP은
 `_release\superseded\`로 옮겨 보존한다. 예전 `_work\<TITLE_ID>\60_release\`·`_work\<TITLE_ID>\40_build\releases\`는
 검증기가 경고와 함께 읽기만 하고, 다음 릴리스 때 `_release\`로 옮긴다. `_release\screenshots\`에는 `50_test` 증거에서

@@ -46,6 +46,11 @@ description: "Text branch technical QA after Korean translation: validate manife
    - 새 한글은 글자별 임의 배율 없이 공통 scale/baseline 사용
    - rect 경계·padding·겹침·페이지·좌표계가 유효
    - face metrics·atlas format·alpha·mip·font reference가 의도 없이 교체되지 않음
+   - **폰트 슬롯 리맵**(레거시 인코딩 렌더러, 예: SJIS 코드로 글리프를 찾는 엔진): 한글을 원본 코퍼스에 안 쓰인 한자
+     코드에 배정하고 그 글리프만 바꾼다. 맵은 append-only(기존 배정 재배치 금지; 이미 빌드된 스크립트·exefs 바이트가
+     깨진다). 번역은 KS X 1001 기준(`bulk_tool.py check --charset ksx1001`), 그 밖의 글자는 남은 슬롯에 `extend`하거나
+     표현을 바꾼다(예: 쌰 → 끙차). 맵 `check` 0건을 빌드 게이트로 둔다. 상세: `engines/compileheart/ENGINE.md`,
+     `engines/otomate/ENGINE.md`.
 6. **아틀라스 왕복·렌더 probe**: `glyph table → atlas → re-import → re-export`를
    독립 프로세스에서 수행하고 manifest와 비교한다. 한글 완성형·자모·숫자·문장부호·
    작은 글자·루비·active/inactive 상태를 실제 consumer로 렌더링해 tofu·빈 outline·

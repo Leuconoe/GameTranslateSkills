@@ -11,9 +11,23 @@
                                  dupfill_xspk.tsv for review) + out/PZ_tm.tsv (exact source from sibling-title manifests).
                                  Exact-source reuse (export dedup, dupfill, TM) stays inside one row class = notes kind
                                  (speaker/name/chara kinds -> name); a row whose notes carry `xclass` opts in to any class
-  check     [--width N]          validate every out/*.tsv row (tokens, line breaks, brackets, JP residue, line width);
+  check     [--width N] [--ws-strict] [--charset ksx1001]
+                                 validate every out/*.tsv row (tokens, line breaks, brackets, JP residue, line width);
                                  ruby markup may (and in Korean must) be dropped: <ruby=..>..</ruby> {ruby:base|..}
                                  [ruby=..]..[/ruby] @rbase@reading@
+                                 --width counts East-Asian wide chars (kana/kanji/Hangul/full-width) as 2 cells, so
+                                 "N full-width chars per line" = --width 2N (e.g. 23 -> 46). Per line the limit is
+                                 max(N, that source line's own width). ALWAYS pass --adapter for check/merge/
+                                 review-apply: the adapter's TOKEN and BREAK (`#n`, `%N`...) decide what is stripped
+                                 and where a width line ends; without it tags count as text.
+                                 --ws-strict (opt-in): each line's leading/trailing ' ' U+3000 U+2002 must equal the
+                                 source line's (Write tools silently strip trailing spaces). Opt-in so already-merged
+                                 manifests stay valid for check-all/review-apply.
+                                 --charset ksx1001 (or adapter CHARSET = 'ksx1001'): Hangul must be one of the 2,350
+                                 KS X 1001 syllables or its 51 modern compatibility jamo (legacy-encoding font remaps)
+  suspect   [--mark]             list rows that look like binary bytes decoded as text (`鰊0` `デ[` `點`, C1/PUA);
+                                 --mark adds notes `extract_only;suspect` (backup copy + merge_log SUSPECT first).
+                                 Heuristic, conservative: review the list before --mark; unflag reverses a row
   seg-export [--long N] [--force] / seg-build   segment TM for long templated rows (glossary-rules rule 10)
   tpl       [--short N]          template TM for short rows differing only in slots (rule 12): out/PT_tpl.tsv fills +
                                  exports/source/tpl_source.txt (one n<TAB>source per untranslated group; answer in a part).
@@ -22,27 +36,33 @@
                                  batches/bulk/slots.tsv class<TAB>ja<TAB>ko; numbers; (曜日). Whole-row template first, then
                                  per-sentence templates. 을/를 이/가 은/는 과/와 으로/로 after a name follow its final consonant.
   merge     [--width N]          ONE atomic manifest write + merge_log (refuses on any error or pending row)
+  supp-extract --adapter A --files F1,F2 --prefix ID [--force]  adapter rows of source files the frozen canonical
+                                 manifest lacks -> text/supplement/SUPP_MANIFEST.tsv + SUPP_SOURCE.txt (n<TAB>source)
   supp-merge [--tm MANIFEST ...] [--width N]  manifest + text/supplement/SUPP_MANIFEST.tsv -> text/
                                  translation_manifest_merged.tsv (atomic + merge_log). Supplement row n value: part
                                  supplement/out/*.tsv `n<TAB>ko` first, else exact-source TM (--tm, e.g. the canonical
                                  manifest, + the parts). No value / `<KEEP>` / value == source: row untouched. Filled
                                  rows pass check; refuses on any error or id collision
   check-all [--width N]          the check rules over the canonical manifest (every translated row with a target_ko)
-  review-apply <edits.tsv> [--width N]  review edits `id<TAB>ko<TAB>category` (optional `id` header) -> ONE atomic
+  review-apply <edits.tsv> [--width N]  review edits `id<TAB>ko<TAB>category` (optional `id` header; ko `<KEEP>` reverts a row to source) -> ONE atomic
                                  manifest write + merge_log `REVIEW ... edits=<hash>`; refuses on unknown/duplicate/
                                  non-translated ids, any check error, check-all errors on the result, or an existing
                                  REVIEW line with the same edits hash (never applied twice). Nothing written on refusal.
                                  Ids of text/supplement/SUPP_MANIFEST.tsv rows edit their supplement/out part line
                                  (no part line yet -> supplement/out/PR_review.tsv); rerun supp-merge afterwards
+  unflag <ids.tsv>               `id<TAB>flag<TAB>reason` -> remove that notes flag (e.g. `extract_only` once a usage
+                                 review clears the row for injection); ONE atomic write + merge_log UNFLAG; refuses
+                                 unknown/duplicate ids, empty reason, or a flag the row lacks
   import-held                    30_translation/text/HELD_FOR_USER.tsv (id, text): text != source -> translation
   resume-md [--force]            write a <=40-line 30_translation/RESUME.md skeleton
-  inject / verify / roundtrip --adapter A --out NEWDIR   overlay write; verify/roundtrip read every row back by key
+  inject / verify / roundtrip --adapter A --out NEWDIR [--merged]   overlay write; verify/roundtrip read every row
+                                 back by key (--merged: use translation_manifest_merged.tsv = canonical + supplement)
   selftest
 
 Parts: out/*.tsv lines `n<TAB>ko` (`<KEEP>` keeps the source). PZ_*/PS_*/PT_* parts are generated by this tool.
 Line breaks: each row keeps its own source form (engine escape `\\n` vs escaped `\\\\n`); parts may use either.
 Held rows: ids listed in HELD_FOR_USER.tsv (+ legacy HELD_ROWS.tsv `first<TAB>last` n ranges) stay source until import-held.
-Adapter (python file): SRC_REL; extract(src_root) -> iter of dict(source_file, source_key, ja, notes[, speaker]);
+Adapter (python file): SRC_REL; extract(src_root) -> iter of dict(source_file, source_key, ja, notes[, speaker][, en = reference text]);
   inject(rows, src_root, out_root) -> [rel paths] writing row['value']; read(roots, rows) -> [value at each row key]
   (roots = [overlay, src_root], first existing file wins; never filter by language); optional TOKEN regex;
   optional overlay_root(out) -> the dir inject actually writes (Unity: <out>/romfs), used for read-back.
@@ -66,17 +86,62 @@ IDLIKE = re.compile(r'^(?=.*[0-9_./])[A-Za-z0-9_./:#-]+$')
 HANGUL = re.compile(r'[가-힣]')
 TOKEN = re.compile(r'<[^<>]*>|\{\d+\}|%%C|%C|%[-+ 0-9.]*[sdfx]|\$\{[^}]*\}|\[[^\[\]\u3040-\u9fff\uac00-\ud7a3]*\]')
 BR = re.compile(r'\\\\n|\\n')  # escaped form (3 chars) first, then the 2-char engine escape
+WBR = BR  # width-check line split; an adapter may widen it with BREAK (e.g. Otomate in-text #n)
 PAIRS = ('「」', '『』', '（）', '【】')
+GLOSS = re.compile(r'([㐀-鿿々]+[぀-ゟ]*(?:[ 　][㐀-鿿々]+[぀-ゟ]*)*[」』]?)[（(]([぀-ヿ]+(?:[ 　][぀-ヿ]+)*)[）)]')  # inline reading gloss 漢字（かな）: Korean drops it
 QUOTES = '「」『』“”‘’"'
+APOS = re.compile(r'(?<=[A-Za-z0-9가-힣])’(?=[A-Za-z가-힣])|(?<=[A-Za-z]s)’(?=[\s,.!?;:]|$)')  # N30’s, Euros’  # word-internal apostrophe, not counted as a quote
 ESC = re.compile(r'\\\\|\\.')
 GEN = ('PZ_dupfill.tsv', 'PZ_tm.tsv')  # dupfill's own outputs (not donors)
-RUBY = re.compile(r'<ruby=[^<>]*>|</ruby>|\[ruby=[^\[\]]*\]|\[/ruby\]|\{ruby:([^{}|:]*)(?:[|:][^{}]*)?\}|@r([^@]*)@[^@]*@')
+RUBY = re.compile(r'<ruby=[^<>]*>|</ruby>|\[ruby=[^\[\]]*\]|\[/ruby\]|\{ruby:([^{}|:]*)(?:[|:][^{}]*)?\}|@r([^@]*)@[^@]*@|#R\([^()]*\)|#Ruby\[([^,\]]*),[^\]]*\]')  # rrlib: #R(reading)base; Otomate: #Ruby[base,reading]
 NAME_KIND = re.compile(r'speaker|name|chara', re.I)
 KOPOL = re.compile(r'(요|니다|니까|죠|세요)[!?~.…―\s」』）)]*$')
 # 을(를) 이(가) 은(는) 과(와) (으)로 (either order): a josa fallback, not a bracket pair
 JOSA_ALT = re.compile(r'(?<=을)\(를\)|(?<=를)\(을\)|(?<=이)\(가\)|(?<=가)\(이\)|(?<=은)\(는\)|(?<=는)\(은\)'
                       r'|(?<=과)\(와\)|(?<=와)\(과\)|\(으\)(?=로)')
 VERBATIM = re.compile(r'\{[^{}]*\}|#[^\s\\<>#、。，！？!?,.「」『』（）()]+')  # {名前キー} / #hashtag spans copied from the source
+WS = ' 　 '  # edge whitespace kept per line under --ws-strict
+WS_STRICT = False
+CHARSET = None  # 'ksx1001': legacy-encoding font remaps render only KS X 1001 Hangul
+JAMO = re.compile('[ᄀ-ᇿ㄰-㆏ꥠ-꥿ힰ-퟿ﾠ-ￜ]')
+_KS = None
+
+
+def ksx1001():
+    """the 2,350 KS X 1001 syllables + 51 modern compatibility jamo, decoded code by code. Encoding to euc_kr is NOT a
+    membership test: Python encodes any syllable via the 8-byte KS X 1001 annex sequence (쌰 -> A4D4 A4B6 A4C1 A4D4)."""
+    global _KS
+    if _KS is None:
+        _KS = frozenset(bytes((h, lo)).decode('euc_kr') for h in range(0xB0, 0xC9) for lo in range(0xA1, 0xFF)) | \
+            frozenset(bytes((0xA4, lo)).decode('euc_kr') for lo in range(0xA1, 0xD4))
+    return _KS
+
+
+def edges(s):
+    """(leading, trailing) whitespace of one line; a whitespace-only line is all leading."""
+    lead = s[:len(s) - len(s.lstrip(WS))]
+    rest = s[len(lead):]
+    return lead, rest[len(rest.rstrip(WS)):]
+
+
+PUNCT = set('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~')
+
+
+def suspect(s):
+    """binary bytes that a legacy-encoding scan decoded as text (seen in Compile Heart DB/STCM scans). Conservative:
+    C1 controls / PUA anywhere; exactly 2 chars = one kana/kanji then one ASCII digit or symbol (`鰊0` `運2` `デ[`);
+    exactly 1 char = a JIS X 0208 level-2 kanji or a kanji outside cp932 (`點`; common one-kanji labels are level 1).
+    Known false positives: `第2`-style labels - review the list before --mark."""
+    if any('\x80' <= c <= '\x9f' or '' <= c <= '' for c in s):
+        return True
+    if len(s) == 2:
+        return bool(JP.match(s[0])) and s[0] not in '、。・' and (s[1] in '0123456789' or s[1] in PUNCT)
+    if len(s) == 1 and '㐀' <= s <= '鿿':
+        try:
+            return s.encode('cp932')[0] >= 0x98  # level-2 kanji start at 0x989F
+        except UnicodeEncodeError:
+            return True
+    return False
 
 
 # ---------- project paths / manifest ----------
@@ -191,7 +256,7 @@ def balanced(s, o, c):
 
 def unruby(s):
     """drop ruby markup, keep the base text (no ruby in Korean)."""
-    return RUBY.sub(lambda m: m.group(1) or m.group(2) or '', s)
+    return RUBY.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or '', s)
 
 
 def check_row(ja, ko, kd='', maxw=0, tok=None):
@@ -201,7 +266,7 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
     if re.search(r'[\t\r\n]', ko):
         return ['control char']
     errs = [f'ruby in Korean {[m.group() for m in RUBY.finditer(ko)][:2]}'] if RUBY.search(ko) else []
-    ko0 = ko
+    ja0, ko0 = ja, ko
     # Japanese-bearing {key}/#tag spans present verbatim in both sides are runtime keys, not JP residue; tokens stay
     keep = {m.group() for m in VERBATIM.finditer(ja) if JP.search(m.group()) and not tok.fullmatch(m.group())} & \
         {m.group() for m in VERBATIM.finditer(ko)}
@@ -221,7 +286,8 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
     if not set(ESC.findall(BR.sub('', ko))) <= set(ESC.findall(BR.sub('', ja))):
         errs.append('stray backslash escape')
     # Quote substitution is allowed: 「」『』 may become “” ‘’ "" in Korean. Only the total number of quote marks must match.
-    q = lambda s: sum(s.count(x) for x in QUOTES)  # noqa: E731
+    # an English word-internal apostrophe (don’t, Let’s, O’Neil) is not a quote mark: a translation drops it
+    q = lambda s: sum(s.count(x) for x in QUOTES) - len(APOS.findall(s))  # noqa: E731
     quotes_swapped = any(x in ko for x in '“”‘’"') and q(ja) == q(ko)
     if q(ja) != q(ko):
         errs.append('quote count (「」『』“”‘’")')
@@ -232,7 +298,9 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
         if o in '「『' and q(ja) != q(ko):
             continue  # already reported as a quote-count error
         if (n(ja, o), n(ja, c)) != (n(ko, o), n(ko, c)):
-            errs.append(f'bracket count {o}{c}')
+            jg = GLOSS.sub(r'\1', WBR.sub('', ja)) if o == '（' else ja  # a gloss may span a line break (DB #n)
+            if (n(jg, o), n(jg, c)) != (n(ko, o), n(ko, c)):
+                errs.append(f'bracket count {o}{c}')
         elif o != '（' and balanced(ja, o, c) and not balanced(ko, o, c):
             errs.append(f'bracket balance {o}{c}')
     if JP.search(tok.sub('', ko)):
@@ -240,9 +308,23 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
     if NAME_KIND.search(kd) and tok.findall(ko) and not tok.findall(ja):  # source-borne tags (player-name param) stay
         errs.append('tag in name row')
     if maxw:
-        w = max(width(tok.sub('', x)) for x in BR.split(ko0))
-        if w > maxw:
-            errs.append(f'line width {w} > {maxw}')
+        w = max(width(tok.sub('', x)) for x in WBR.split(ko0))
+        lim = max(maxw, max(width(tok.sub('', x)) for x in WBR.split(ja)))  # a source line already over the limit sets its own budget
+        if w > lim:
+            errs.append(f'line width {w} > {lim}')
+    if WS_STRICT:
+        # tokens become a placeholder, not '', so a word space after an inline value token (%s 입수) is not an edge
+        js, ks = [tok.sub('\0', x) for x in WBR.split(unruby(ja0))], [tok.sub('\0', x) for x in WBR.split(ko0)]
+        if len(js) != len(ks):  # break-count error already reported: compare the row's own edges
+            js, ks = [''.join(js)], [''.join(ks)]
+        for i, (a, b) in enumerate(zip(js, ks), 1):
+            if edges(a) != edges(b):
+                errs.append(f'edge whitespace line {i} {edges(a)!r} != {edges(b)!r}')
+                break
+    if CHARSET == 'ksx1001':
+        bad = sorted({c for c in ko0 if ('가' <= c <= '힣' or JAMO.match(c)) and c not in ksx1001()})
+        if bad:
+            errs.append(f'outside KS X 1001 {bad[:5]}')
     return errs
 
 
@@ -259,7 +341,14 @@ def read_parts(p, generated=True):
 
 def collect(p, rows, maxw=0, tok=None):
     res, errs, h = {}, [], held(p, rows)
+    # a hand-written <KEEP> on a non-export n (a duplicate row) is an invented row: it would block that row's dupfill
+    exp = {int(l.split('\t', 1)[0]) for l in p.src.read_text(encoding='utf-8-sig').split('\n')
+           if l[:1].isdigit()} if p.src.exists() else set()
     for where, g in read_parts(p):
+        if exp and len(g) == 2 and g[1] == '<KEEP>' and g[0].isdigit() and int(g[0]) not in exp \
+                and where.split(':')[0] not in GEN:
+            errs.append(f'{where}: n {g[0]} <KEEP> on a row not in the export (invented n?)')
+            continue
         if len(g) != 2 or not g[0].isdigit() or not 1 <= int(g[0]) <= len(rows):
             errs.append(f'{where}: bad line {g[:2]}')
             continue
@@ -348,7 +437,7 @@ def cmd_check(p, rows, a, quiet=False):
     res, errs, h = collect(p, rows, a.width)
     pend = [n for n in pending(rows, h) if n not in res]
     if errs:
-        print('\n'.join(errs[:80]))
+        print('\n'.join(errs if getattr(a, 'all', False) else errs[:80]))
     if not quiet:
         print(f'check rows={len(res)} errors={len(errs)} pending={len(pend)} {pend[:10]} held={len(h)}')
     return res, errs, pend, h
@@ -403,6 +492,10 @@ def cmd_review_apply(p, rows, a):
             errs.append(f'line {k}: {i} needs id<TAB>ko<TAB>category')
         elif n and r['status'] != 'translated':
             errs.append(f'line {k}: {i} status {r["status"]}')
+        elif ko == '<KEEP>' and n:  # revert to source (e.g. a runtime key found in QA): target_ko '' + keep_source
+            cats[cat] += 1
+            if r['target_ko'] or 'keep_source' not in r['notes'].split(';'):
+                new[n] = ko
         else:
             ko = fix_br(r['ja'], ko)
             errs += [f'line {k}: {i} {e}' for e in check_row(r['ja'], ko, kind(r), a.width)]
@@ -415,7 +508,12 @@ def cmd_review_apply(p, rows, a):
         print('\n'.join(errs[:80]))
         sys.exit(f'refuse review-apply: {len(errs)} errors - manifest untouched')
     for n, ko in new.items():
-        rows[n - 1]['target_ko'] = ko
+        if ko == '<KEEP>':
+            rows[n - 1]['target_ko'] = ''
+            if 'keep_source' not in rows[n - 1]['notes'].split(';'):
+                rows[n - 1]['notes'] += ';keep_source'
+        else:
+            rows[n - 1]['target_ko'] = ko
     bad = check_all(rows, a.width)
     if bad:
         print('\n'.join(bad[:80]))
@@ -437,6 +535,60 @@ def cmd_review_apply(p, rows, a):
           f'{dict(cats)} edits={h} | check-all OK | sha256 {sha}' + (' | rerun supp-merge' if snew else ''))
 
 
+def cmd_unflag(p, rows, a):
+    """id<TAB>flag<TAB>reason (optional `id` header) -> drop that notes flag (e.g. extract_only after a per-title usage
+    review) in ONE atomic manifest write + merge_log UNFLAG; refuses unknown/duplicate ids, a missing reason or a flag
+    the row does not carry (so a set is never applied twice). target_ko/status are untouched."""
+    if not a.edits:
+        sys.exit('unflag needs <ids.tsv> (id<TAB>flag<TAB>reason)')
+    hdr, rows, bom = load(p)
+    sp = Prj(p.root)  # supplement ids (text/supplement/SUPP_MANIFEST.tsv) are unflagged in that manifest
+    sp.man = p.supp / 'SUPP_MANIFEST.tsv'
+    shdr, srows, sbom = load(sp) if sp.man.exists() else (None, [], False)
+    lines = [l.rstrip('\r').split('\t') for l in Path(a.edits).read_text(encoding='utf-8-sig').split('\n') if l.strip()]
+    if lines and lines[0][0] == 'id':
+        lines = lines[1:]
+    by, seen, errs, flags = {r['id']: r for r in srows + rows}, set(), [], collections.Counter()
+    for k, g in enumerate(lines, 1):
+        i, fl, why = (g + [''] * 3)[:3]
+        r = by.get(i)
+        if r is None or i in seen or len(g) != 3 or not why or fl not in r['notes'].split(';')[1:]:
+            errs.append(f'line {k}: {i} unknown/duplicate/no reason/flag {fl!r} not in notes')
+        seen.add(i)
+        flags[fl] += 1
+    if errs or not lines:
+        print('\n'.join(errs[:80]))
+        sys.exit(f'refuse unflag: {len(errs)} errors - manifest untouched')
+    for i, fl, _ in (g[:3] for g in lines):
+        by[i]['notes'] = ';'.join(x for x in by[i]['notes'].split(';') if x != fl)
+    sids = {r['id'] for r in srows}
+    if any(g[0] in sids for g in lines):
+        print(f'supplement {sp.man.name} sha256 {save(sp, shdr, srows, sbom)}')
+    sha = save(p, hdr, rows, bom)
+    log(p, f'UNFLAG\t{len(lines)} rows\t{dict(flags)}\tsrc={Path(a.edits).name}\t{sha}')
+    print(f'UNFLAG {len(lines)} rows {dict(flags)} | sha256 {sha}')
+
+
+def cmd_suspect(p, rows, a):
+    """list rows whose source looks like binary bytes decoded as text (suspect()); --mark adds notes
+    `extract_only;suspect` (inject keeps the source bytes) after a backup copy of the manifest. Notes only."""
+    hdr, rows, bom = load(p)
+    hits = [(n, r) for n, r in enumerate(rows, 1) if suspect(r['ja']) and 'suspect' not in r['notes'].split(';')]
+    for n, r in hits[:200]:
+        print(f'{n}\t{r["id"]}\t{r["status"]}\t{r["ja"]!r}\t{r["notes"]}')
+    if not a.mark or not hits:
+        return print(f'suspect {len(hits)} rows' + (' (--mark to flag them)' if hits else ''))
+    raw = p.man.read_bytes()
+    bak = p.man.with_name(f'{p.man.stem}.pre-suspect-{hashlib.sha256(raw).hexdigest()[:12]}.tsv')
+    if not bak.exists():
+        bak.write_bytes(raw)
+    for _, r in hits:
+        r['notes'] += ''.join(f';{f}' for f in ('extract_only', 'suspect') if f not in r['notes'].split(';'))
+    sha = save(p, hdr, rows, bom)
+    log(p, f'SUSPECT\t{len(hits)} rows\tbackup={bak.name}\t{sha}')
+    print(f'SUSPECT marked {len(hits)} rows (backup {bak.name}) | sha256 {sha}')
+
+
 def cmd_merge(p, rows, a):
     hdr, rows, bom = load(p)
     res, errs, pend, h = cmd_check(p, rows, a, quiet=True)
@@ -455,6 +607,35 @@ def cmd_merge(p, rows, a):
     log(p, f'BULK\t{len(res)} rows\tnontrans={nt}\tQA_OK\theld={len(h)}\t{sha}')
     print(f'merged {len(res)} + nontrans {nt} | translated {sum(r["status"] == "translated" for r in rows)}/'
           f'{len(rows)} | held {len(h)} | sha256 {sha}')
+
+
+def cmd_preview(p, rows, a):
+    """dry-build rows while translation is still running: manifest + every check-clean part row + in-memory exact
+    duplicate fills (same key()) -> --out TSV. Never writes the canonical manifest, merge_log or parts; feed the
+    file to inject/verify --rows and to the engine build's --manifest."""
+    hdr, rows, _ = load(p)
+    out = Path(a.out).resolve()
+    if out.exists() or out.parent == p.man.parent.resolve():
+        sys.exit(f'refuse: {out} exists or sits beside the canonical manifest')
+    res, errs, h = collect(p, rows, a.width)
+    bad = {int(m.group(1)) for e in errs for m in [re.search(r': n (\d+) ', e)] if m}
+    res = {n: ko for n, ko in res.items() if n not in bad}
+    don = {}
+    for n, ko in res.items():
+        don.setdefault(key(rows[n - 1]), ko)
+    dup = 0
+    for n, r in enumerate(rows, 1):
+        ko = res.get(n)
+        if ko is None and r['status'] == 'new' and n not in h and key(r) in don:
+            ko, dup = don[key(r)], dup + 1
+            ko = ko if ko == '<KEEP>' else fix_br(r['ja'], ko)
+        if ko is not None:
+            r['target_ko'], r['status'] = ('' if ko == '<KEEP>' else ko), 'translated'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text('\t'.join(hdr) + '\n' + ''.join('\t'.join(r.get(x, '') for x in hdr) + '\n' for r in rows),
+                   encoding='utf-8', newline='\n')
+    print(f'preview {out}: parts {len(res)} (skipped {len(bad)} rows with check errors) + dup {dup} | '
+          f'translated {sum(r["status"] == "translated" for r in rows)}/{len(rows)} | held {len(h)}')
 
 
 def lead(ja, ko):
@@ -553,7 +734,7 @@ def cmd_resume_md(p, rows, a):
              f'- 재개 지점: `{me.format("next")}`',
              '- 보류: `30_translation/text/HELD_FOR_USER.tsv` (id<TAB>text) 끝에 덧붙임. 0행이면 만들지 않음.', '',
              '## 마지막 1회', f'1. `{me.format("dupfill")}`  (자매 타이틀 TM: `--tm <manifest>`)',
-             f'2. `{me.format("check")}` → 실패 행만 수정',
+             f'2. `{me.format("check")} --adapter <A> --width <전각 N자=2N> [--ws-strict]` → 실패 행만 수정',
              f'3. `{me.format("merge")}`', f'4. `{me.format("verify")} --adapter <A> --out <새 폴더>`', '',
              '## State', '- 실행 | 행 수 / 토큰 | 다음 지점']
     assert len(lines) <= 40
@@ -899,9 +1080,47 @@ def cmd_extract(p, a):
         assert not re.search(r'[\t\r\n]', r['ja']), (r['source_file'], r['source_key'])
         notes = r.get('notes', '') + (f";spk={r['speaker']}" if r.get('speaker') else '')
         rows.append({'id': f'{a.prefix}{n:06d}', 'source_file': r['source_file'], 'source_key': r['source_key'],
-                     'ja': r['ja'], 'en': '', 'target_ko': '', 'status': 'new', 'notes': notes})
+                     'ja': r['ja'], 'en': r.get('en', ''), 'target_ko': '', 'status': 'new', 'notes': notes})
+        assert not re.search(r'[\t\r\n]', rows[-1]['en']), (r['source_file'], r['source_key'])
     sha = save(p, ['id', 'source_file', 'source_key', 'ja', 'en', 'target_ko', 'status', 'notes'], rows, False)
     print(f'extract rows={len(rows)} unique={len({r["ja"] for r in rows})} sha256={sha}')
+
+
+def cmd_supp_extract(p, a):
+    """adapter rows of the --files source files -> text/supplement/SUPP_MANIFEST.tsv (canonical header, status new) +
+    text/supplement/SUPP_SOURCE.txt (`n<TAB>source`, first row of each unique (class, source), translatable only;
+    answer in supplement/out/*.tsv, then supp-merge). For sources found after the canonical manifest was frozen: the
+    canonical manifest is never touched; refuses an existing SUPP_MANIFEST (--force), a source file already in the
+    canonical manifest, or an id colliding with a canonical id."""
+    ad, files = adapter(a.adapter), set((a.files or '').split(',')) - {''}
+    sp = Prj(p.root)
+    sp.man, srcf = p.supp / 'SUPP_MANIFEST.tsv', p.supp / 'SUPP_SOURCE.txt'
+    if sp.man.exists() and not a.force:
+        sys.exit(f'refuse: {sp.man} exists')
+    hdr, rows0, _ = load(p)
+    have, ids = {r['source_file'] for r in rows0}, {r['id'] for r in rows0}
+    if not files or files & have:
+        sys.exit(f'refuse: --files empty or already in the canonical manifest: {sorted(files & have)}')
+    rows = []
+    for r in ad.extract(src_root(p, a, ad)):
+        if r['source_file'] in files:
+            assert not re.search(r'[\t\r\n]', r['ja']), (r['source_file'], r['source_key'])
+            notes = r.get('notes', '') + (f";spk={r['speaker']}" if r.get('speaker') else '')
+            rows.append({'id': f'{a.prefix}{len(rows) + 1:06d}', 'source_file': r['source_file'],
+                         'source_key': r['source_key'], 'ja': r['ja'], 'en': '', 'target_ko': '', 'status': 'new',
+                         'notes': notes})
+    bad = sorted({r['id'] for r in rows} & ids) + sorted(files - {r['source_file'] for r in rows})
+    if not rows or bad:
+        sys.exit(f'refuse: no rows or id collision / file without rows: {bad[:5]}')
+    sha = save(sp, hdr, rows, False)
+    seen, lines = set(), []
+    for n, r in enumerate(rows, 1):
+        if translatable(r['ja']) and key(r) not in seen:
+            seen.add(key(r))
+            lines.append(f"{n}\t{r['ja']}\n")
+    w_atomic(srcf, ''.join(lines))
+    log(p, f'SUPP-EXTRACT\t{len(rows)} rows\tunique={len(lines)}\tfiles={",".join(sorted(files))}\t{sha}')
+    print(f'supp-extract rows={len(rows)} unique={len(lines)} -> {sp.man} sha256={sha}; source -> {srcf}')
 
 
 def cmd_overlay(p, rows, a, mode):
@@ -909,8 +1128,11 @@ def cmd_overlay(p, rows, a, mode):
     sr, out = src_root(p, a, ad), Path(a.out)
     if out.exists():
         sys.exit(f'refuse: {out} exists (each build gets a new dir)')
+    xo = 0  # notes `extract_only`: the adapter never injects the row, so it must read back as source
     for r in rows:
-        r['value'] = r['ja'] if mode == 'roundtrip' else (r['target_ko'] or r['ja'])
+        keep = mode == 'roundtrip' or 'extract_only' in r.get('notes', '').split(';')
+        xo += keep and mode != 'roundtrip'
+        r['value'] = r['ja'] if keep else (r['target_ko'] or r['ja'])
     files = ad.inject(rows, sr, out)
     ov = Path(ad.overlay_root(out)) if hasattr(ad, 'overlay_root') else out  # e.g. <out>/romfs
     if mode == 'inject':
@@ -920,7 +1142,7 @@ def cmd_overlay(p, rows, a, mode):
     same = sum((ov / f).read_bytes() == (sr / f).read_bytes() for f in files)
     for b in bad[:20]:
         print('MISMATCH', *b, sep='\t')
-    print(f'{mode} rows={len(rows)} mismatch={len(bad)} files={len(files)} byte_identical={same}')
+    print(f'{mode} rows={len(rows)} mismatch={len(bad)} files={len(files)} byte_identical={same} extract_only={xo}')
     return 1 if bad else 0
 
 
@@ -931,6 +1153,17 @@ def selftest():
     assert check_row('「あ」\\n　い%s', '「가」\\n　나%s') == []
     assert check_row('「あ」と『い』', '"가"와 \'나\'') != []          # apostrophes are not quote substitutes
     assert check_row('「あ」と『い』', '"가"와 "나"') == []             # quote substitution allowed
+    assert check_row('Let’s go, “Kahp’tl’sm”', '가자, “카프’틀’슴”') == []  # word-internal apostrophes dropped/kept freely
+    assert check_row('“a”', '가') != [] and check_row('N30’s and Euros’ box', 'N30과 에우로스의 상자') == []
+    assert check_row('初心（うぶ）なところ', '순진한 구석') == []        # reading gloss dropped
+    assert check_row('初心（うぶ）なところ', '순진한（우부） 구석') == []
+    assert check_row('あ（い）', '아') != []                           # non-gloss parens still counted
+    assert check_row('五十鈴 六郎（いすず りくろう）氏', '이스즈 리쿠로 씨') == []  # spaced full-name gloss
+    assert check_row('「慎之介」（しんのすけ）', '「신노스케」') == []          # gloss after a quoted name
+    assert check_row('#R(れん,びん)憐憫か（笑）', '연민인가（웃음）') == []      # rrlib ruby dropped in Korean
+    assert check_row('#R(はら)孕んで', '#R(배)임신해서') != []              # ruby left in Korean
+    assert check_row('（#Ruby[橙華,とうか]の会）', '（등화회）') == []        # Otomate ruby dropped in Korean
+    assert check_row('#Ruby[橙華,とうか]', '#Ruby[등화,등화]') != []        # Otomate ruby left in Korean
     assert check_row('「あ」と『い』', '“가”와 ‘나’') == []
     assert check_row('「あ」', '"가') != []                             # a quote mark lost
     assert check_row('あ\\nい', '가 나') and check_row('あ<b>', '가') and check_row('あ', '가あ')
@@ -1055,6 +1288,15 @@ def selftest():
     assert check_row('{チケット名称}を使う', '{チケット名}을 사용') != [] and check_row('使う', '{チケット}을 사용') != []
     assert check_row('{0}と{1}', '{1}와 {0}') != [] and check_row('#ごとぱず', '#ごとぱ') != []
     assert check_row('あい', '가나다라(를)', maxw=8) != []  # width counts the original Korean
+    global WBR
+    _w, WBR = WBR, re.compile(r'\\\\n|\\n|#n')  # adapter BREAK: in-text #n splits width lines
+    assert check_row('あ#nい', '가나다#n라마바', maxw=6) == [] and check_row('あい', '가나다라마바', maxw=6) != []
+    assert check_row('あいうえ', '가나다라', maxw=6) == [] and check_row('あいうえ', '가나다라마', maxw=6) != []  # source over limit = own budget
+    assert check_row('蜂須賀兼#n（はちすか　けん）が', '하치스카 켄#n이') == []  # reading gloss across a break
+    assert check_row('等々力（とどろき　#nまさよし）は', '토도로키#n마사요시는') == []
+    assert check_row('御國れい（みくに　れい）。', '미쿠니 레이.') == []  # kanji+kana given name
+    assert check_row('一色#n康弘（いっしき）と（笑）', '잇시키#n야스히로와') != []  # a real paren pair still counts
+    WBR = _w
     with tempfile.TemporaryDirectory() as d:  # supp-merge
         p = Prj(d)
         save(p, hdr, [dict(zip(hdr, ('T1', 'f', '1', '元気？', '', '잘 지내?', 'translated', 'dlg')))], True)
@@ -1080,6 +1322,24 @@ def selftest():
             cmd_supp_merge(p, None, ns)
             raise AssertionError('supp-merge accepted JP residue')
         assert m.read_bytes() == before
+        ad = Path(d) / 'ad_supp.py'  # supp-extract: rows of --files only, canonical untouched, refuses a rerun
+        ad.write_text("SRC_REL = '.'\ndef extract(src):\n    yield dict(source_file='f', source_key='1', ja='元気？')\n"
+                      "    for i, ja in enumerate(('もう一回', '%Nはい', 'もう一回')):\n"
+                      "        yield dict(source_file='g', source_key=str(i), ja=ja, notes='nqmsg')\n",
+                      encoding='utf-8')
+        canon = p.man.read_bytes()
+        ns = argparse.Namespace(adapter=str(ad), files='g', prefix='NQ', src=None, force=True)  # replaces the above
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_supp_extract(p, ns)
+        ns.force = False
+        sm = (p.supp / 'SUPP_MANIFEST.tsv').read_text(encoding='utf-8').split('\n')
+        assert p.man.read_bytes() == canon and sm[0].split('\t') == hdr and sm[1].startswith('NQ000001\tg\t0\tもう一回')
+        assert len([l for l in sm[1:] if l]) == 3
+        assert (p.supp / 'SUPP_SOURCE.txt').read_text(encoding='utf-8') == '1\tもう一回\n2\t%Nはい\n'
+        for bad_ns in (ns, argparse.Namespace(adapter=str(ad), files='f', prefix='X', src=None, force=True)):
+            with contextlib.suppress(SystemExit):
+                cmd_supp_extract(p, bad_ns)
+                raise AssertionError('supp-extract accepted a rerun / a canonical source file')
     with tempfile.TemporaryDirectory() as d:  # check-all / review-apply
         p = Prj(d)
         src = [('こんにちは', '안녕', 'translated'), ('元気？\\nうん', '잘 지내?\\n응', 'translated'), ('あ', '', 'new')]
@@ -1115,6 +1375,12 @@ def selftest():
         assert 'already has REVIEW' in refused(edits)                                # same edits never twice
         w_atomic(Path(ns.edits), 'T1\t안녕\t말투\n')                                   # a new edit set still applies
         assert 'REVIEW applied 1 rows' in said(cmd_review_apply, p, None, ns)
+        w_atomic(Path(ns.edits), 'T1\t<KEEP>\truntime_key\n')                        # <KEEP> reverts to source
+        assert 'REVIEW applied 1 rows' in said(cmd_review_apply, p, None, ns)
+        _, rows, _ = load(p)
+        assert rows[0]['target_ko'] == '' and 'keep_source' in rows[0]['notes'].split(';')
+        w_atomic(Path(ns.edits), 'T1\t안녕\t말투\nT2\t<KEEP>\tx\n')                   # restore for the checks below
+        said(cmd_review_apply, p, None, ns)
         # supplement ids: the edit rewrites that row's line in supplement/out, or appends to PR_review.tsv
         sp = Prj(d)
         sp.man = p.supp / 'SUPP_MANIFEST.tsv'
@@ -1130,6 +1396,66 @@ def selftest():
         said(cmd_supp_merge, p, None, argparse.Namespace(tm=None, width=0))
         got = p.man.with_name('translation_manifest_merged.tsv').read_text(encoding='utf-8-sig')
         assert '\t닫기\ttranslated' in got and '\t돌아가기\ttranslated' in got
+        # unflag: drop a reviewed notes flag (never the kind), atomic, refuses a second application
+        _, rows, _ = load(p)
+        rows[0]['notes'] = 'lit;extract_only;esc'
+        save(p, hdr, rows, True)
+        ns.edits = str(Path(d, 'unflag.tsv'))
+        for bad in ('T1\textract_only\n', 'T9\textract_only\tok\n', 'T2\textract_only\tok\n', 'T1\tlit\tok\n'):
+            w_atomic(Path(ns.edits), bad)
+            before = p.man.read_bytes()
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cmd_unflag(p, None, ns)
+                raise AssertionError(f'unflag accepted {bad!r}')
+            except SystemExit as e:
+                assert 'manifest untouched' in str(e) and p.man.read_bytes() == before
+        w_atomic(Path(ns.edits), 'id\tflag\treason\nT1\textract_only\tdisplay text\n')
+        assert 'UNFLAG 1 rows' in said(cmd_unflag, p, None, ns)
+        _, rows, _ = load(p)
+        assert rows[0]['notes'] == 'lit;esc' and rows[0]['target_ko'] == '안녕' and rows[0]['status'] == 'translated'
+        assert 'UNFLAG\t1 rows' in p.log.read_text(encoding='utf-8')
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cmd_unflag(p, None, ns)
+            raise AssertionError('unflag applied twice')
+        except SystemExit:
+            pass
+    # --ws-strict: per-line edge whitespace follows the source (off by default)
+    global WS_STRICT, CHARSET
+    assert check_row('あ　', '아') == []                                  # default: not checked
+    WS_STRICT = True
+    assert check_row('あ　', '아') != [] and check_row('あ　', '아　') == [] and check_row('あ　', '아 ') != []
+    assert check_row('あ\\n　い ', '아\\n　이 ') == [] and check_row('あ\\nい ', '아\\n이') != []
+    assert check_row('<b>あ', '<b> 아') == [] and check_row('　\\nあ', '　\\n아') == []  # space after a token is inner; blank line
+    assert check_row('<b>あ ', '<b> 아') != []
+    assert check_row('名 前', '이 름') == [] and check_row(' あ', ' 아') != []
+    WS_STRICT = False
+    # --charset ksx1001: the 2,350 syllables + 51 jamo; euc_kr encodability is not membership (쌰 has an 8-byte form)
+    assert len(ksx1001()) == 2401 and '쌰'.encode('euc_kr') and '쌰' not in ksx1001() and '힝' in ksx1001()
+    assert check_row('よいしょ', '쌰') == []
+    CHARSET = 'ksx1001'
+    assert check_row('よいしょ', '끙차') == [] and check_row('笑', 'ㅋㅋ') == []
+    assert any('KS X 1001' in e for e in check_row('よいしょ', '쌰')) and check_row('あ', '가') != []
+    CHARSET = None
+    # suspect rows: binary bytes decoded as text
+    assert all(suspect(s) for s in ('鰊0', '運2', 'デ[', '點', 'あ', 'あ\x85'))
+    assert not any(suspect(s) for s in ('点', '火', 'はい', 'OK', 'A級', '2人', 'あ。', '、0', '鰊の塩焼き'))
+    with tempfile.TemporaryDirectory() as d:
+        p = Prj(d)
+        src = [('鰊0', 'db'), ('はい', 'db'), ('點', 'stcm;extract_only;suspect'), ('デ[', 'stcm')]
+        save(p, hdr, [dict(zip(hdr, (f'T{i}', 'f', str(i), ja, '', '', 'new', nt)))
+                      for i, (ja, nt) in enumerate(src, 1)], True)
+        before = p.man.read_bytes()
+        assert said(cmd_suspect, p, None, argparse.Namespace(mark=False)).endswith('suspect 2 rows (--mark to flag them)\n')
+        assert p.man.read_bytes() == before
+        assert 'SUSPECT marked 2 rows' in said(cmd_suspect, p, None, argparse.Namespace(mark=True))
+        _, rows, bom = load(p)
+        assert bom and [r['notes'] for r in rows] == ['db;extract_only;suspect', 'db', 'stcm;extract_only;suspect',
+                                                      'stcm;extract_only;suspect']
+        assert [f.read_bytes() for f in p.man.parent.glob('*.pre-suspect-*.tsv')] == [before]
+        assert 'SUSPECT\t2 rows' in p.log.read_text(encoding='utf-8')
+        assert said(cmd_suspect, p, None, argparse.Namespace(mark=True)).strip() == 'suspect 0 rows'
     print('selftest ok')
 
 
@@ -1149,33 +1475,51 @@ def main():
     ap.add_argument('--src')
     ap.add_argument('--out')
     ap.add_argument('--prefix', default='T')
+    ap.add_argument('--files', help='supp-extract: comma-separated source_file values')
     ap.add_argument('--tm', action='append')
-    ap.add_argument('--width', type=int, default=0)
+    ap.add_argument('--width', type=int, default=0,
+                    help='max line width in cells; wide/full-width/Hangul = 2, so N full-width chars = 2N')
+    ap.add_argument('--ws-strict', action='store_true', help='check: per-line leading/trailing whitespace = source')
+    ap.add_argument('--charset', choices=['ksx1001'], help='check: Hangul limited to KS X 1001 (font remap engines)')
+    ap.add_argument('--mark', action='store_true', help='suspect: add notes extract_only;suspect')
     ap.add_argument('--long', type=int, default=100)
     ap.add_argument('--short', type=int, default=60)
     ap.add_argument('--speaker', action='store_true')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--all', action='store_true', help='check: print every error (default first 80)')
+    ap.add_argument('--merged', action='store_true', help='inject/verify/roundtrip: read translation_manifest_merged.tsv')
+    ap.add_argument('--rows', help='inject/verify/roundtrip: read this manifest-format TSV (e.g. a preview file)')
+    sys.stdout.reconfigure(encoding='utf-8')  # before parse_args: --help prints non-cp949 examples
     a = ap.parse_args()
-    sys.stdout.reconfigure(encoding='utf-8')
     if a.cmd == 'selftest':
         return selftest()
     p = Prj(a.project)
     if a.cmd == 'extract':
         return cmd_extract(p, a)
+    if a.cmd == 'supp-extract':
+        return cmd_supp_extract(p, a)
+    global TOKEN, WBR, WS_STRICT, CHARSET
+    WS_STRICT, CHARSET = a.ws_strict, a.charset
     if a.adapter:
         ad = adapter(a.adapter)
-        global TOKEN
         TOKEN = getattr(ad, 'TOKEN', TOKEN)
-    _, rows, _ = load(p)
+        WBR = getattr(ad, 'BREAK', WBR)
+        CHARSET = CHARSET or getattr(ad, 'CHARSET', None)
     if a.cmd in ('inject', 'verify', 'roundtrip'):
-        return cmd_overlay(p, rows, a, a.cmd)
+        if a.merged:  # canonical + supplement rows (supp-merge output); never written by these commands
+            p.man = p.man.with_name('translation_manifest_merged.tsv')
+        if a.rows:  # e.g. a `preview` file for a dry build
+            p.man = Path(a.rows)
+        return cmd_overlay(p, load(p)[1], a, a.cmd)
+    _, rows, _ = load(p)
     if a.cmd == 'check':
         res, errs, pend, h = cmd_check(p, rows, a)
         return 1 if errs else 0
     fn = {'export': cmd_export, 'next': cmd_next, 'dupfill': cmd_dupfill, 'merge': cmd_merge,
           'import-held': cmd_import_held, 'resume-md': cmd_resume_md, 'seg-export': cmd_seg_export,
           'seg-build': cmd_seg_build, 'tpl': cmd_tpl, 'supp-merge': cmd_supp_merge, 'check-all': cmd_check_all,
-          'review-apply': cmd_review_apply}.get(a.cmd)
+          'review-apply': cmd_review_apply, 'unflag': cmd_unflag, 'suspect': cmd_suspect,
+          'preview': cmd_preview}.get(a.cmd)
     if not fn:
         sys.exit(f'unknown command {a.cmd}')
     return fn(p, rows, a)

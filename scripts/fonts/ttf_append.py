@@ -2,7 +2,11 @@
 """ttf_append.py - append donor glyphs (e.g. Hangul) to an original TrueType font; original glyphs stay byte-exact.
 
   python -I ttf_append.py build  --orig ORIG.ttf --donor KO.ttf|.otf --out NEW.ttf [charset] [--scale F] [--dy UNITS]
-  python -I ttf_append.py verify --orig ORIG.ttf --out NEW.ttf [charset]
+                                 [--remap MAP.tsv]
+  python -I ttf_append.py verify --orig ORIG.ttf --out NEW.ttf [charset] [--remap MAP.tsv]
+  python -I ttf_append.py manifest --orig ORIG.ttf --out NEW.ttf [charset] [--remap MAP.tsv] --atlas-out
+                                 FONT_ATLAS_MANIFEST.tsv --coverage-out FONT_COVERAGE.tsv [--probe-png P --probe-text F]
+                                 (virtual em-grid records for validate-font-atlas.mjs + orig/new/slot render probe)
   python -I ttf_append.py selftest
 
 charset (union): --chars FILE (every char of a UTF-8 text file; control chars ignored)
@@ -13,6 +17,10 @@ Transform: ONE affine for every new glyph: s = orig_upem / donor_upem * --scale,
 Preserved: glyf bytes, hmtx/vmtx and cmap entries of every original glyph; every other table raw-identical.
 Changed: glyf/loca/hmtx/vmtx/cmap/post (names appended) + bounds-only fields of head/hhea/vhea/maxp.
 Dropped (per-glyph tables that would turn invalid): hdmx, LTSH, DSIG. Original must be static TrueType (glyf).
+--remap MAP.tsv (engines/compileheart/tools/sjis_remap.py map: char<TAB>sjis<TAB>slot): legacy-encoding scripts store
+  Hangul as spare kanji; every slot code point is re-pointed to the glyph of its char (appended or original), the map
+  chars join the charset. These slot cmap entries are the only original cmap entries allowed to change (verify checks
+  each points at its char's glyph).
 build refuses to overwrite, writes NEW.ttf + NEW.ttf.json (params) and runs verify (exit 1 on any issue).
 Libraries: fontTools + Pillow from GT_PYLIB (default E:\\NSW\\_tools\\python).
 """
@@ -89,7 +97,19 @@ def charset_of(a):
 
 
 # ---------- build
-def build(orig, donor, out, chars, scale=1.0, dy=0.0):
+def load_remap(path):
+    """{slot code point: char} from a sjis_remap map TSV."""
+    out = {}
+    for ln in Path(path).read_text(encoding='utf-8').splitlines()[1:]:
+        if ln:
+            ch, _, slot = ln.split('\t')[:3]
+            out[ord(slot)] = ch
+    return out
+
+
+def build(orig, donor, out, chars, scale=1.0, dy=0.0, remap=None):
+    remap = remap or {}
+    chars = sorted(set(chars) | set(remap.values()))
     out = Path(out)
     if out.exists() or Path(f'{out}.json').exists():
         raise SystemExit(f'refuse to overwrite {out}')
@@ -151,6 +171,10 @@ def build(orig, donor, out, chars, scale=1.0, dy=0.0):
     for t in src['cmap'].tables:
         if t.isUnicode() and t.format in (4, 12):
             t.cmap.update({ord(c): nm for c, nm in zip(add, names) if t.format == 12 or ord(c) < 0x10000})
+    full = {**cm0, **{ord(c): nm for c, nm in zip(add, names)}}
+    for t in src['cmap'].tables:
+        if t.isUnicode() and t.format in (4, 12):
+            t.cmap.update({cp: full[ord(ch)] for cp, ch in remap.items() if t.format == 12 or cp < 0x10000})
 
     # post: keep the original bytes; v2 appends name indices + Pascal strings for the new glyphs
     ver = struct.unpack_from('>I', post)[0]
@@ -199,14 +223,16 @@ def build(orig, donor, out, chars, scale=1.0, dy=0.0):
     meta = {'orig': str(orig), 'orig_sha256': sha(raw), 'donor': str(donor), 'donor_sha256': sha(draw_),
             'out_sha256': sha(nb), 'orig_upem': upem, 'donor_upem': don['head'].unitsPerEm, 'scale_param': scale,
             'scale': round(s, 6), 'dy_units': dy, 'vertical_origin': vorg, 'cubic_donor': cubic, 'added': len(add),
-            'glyphs_before': n0, 'glyphs_after': len(order), 'dropped_tables': dropped,
+            'glyphs_before': n0, 'glyphs_after': len(order), 'dropped_tables': dropped, 'remapped': len(remap),
             'added_codepoints': ''.join(add)}
     Path(f'{out}.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
     return meta
 
 
 # ---------- verify
-def verify(orig, out, chars):
+def verify(orig, out, chars, remap=None):
+    remap = remap or {}
+    chars = sorted(set(chars) | set(remap.values()))
     r0, r1 = Path(orig).read_bytes(), Path(out).read_bytes()
     f0, f1 = font(r0), font(r1)
     issues = []
@@ -221,9 +247,14 @@ def verify(orig, out, chars):
     cbad = 0
     for t0 in f0['cmap'].tables:
         t1 = f1['cmap'].getcmap(t0.platformID, t0.platEncID)
-        cbad += sum(t1 is None or gid1.get(t1.cmap.get(cp)) != gid0[nm] for cp, nm in t0.cmap.items())
+        cbad += sum(t1 is None or gid1.get(t1.cmap.get(cp)) != gid0[nm] for cp, nm in t0.cmap.items() if cp not in remap)
     if gbad or mbad or cbad:
         issues.append(f'original glyphs changed: glyf={gbad} metrics={mbad} cmap={cbad}')
+    best1 = f1.getBestCmap()
+    rbad = sum(t.cmap.get(cp) != best1.get(ord(ch)) for t in f1['cmap'].tables if t.isUnicode() and t.format in (4, 12)
+               for cp, ch in remap.items() if t.format == 12 or cp < 0x10000)
+    if rbad:
+        issues.append(f'remap: {rbad} slot cmap entries do not point at their char glyph')
     tbad = [t for t in f0.reader.keys() if t not in CHANGED and t not in DROPPED
             and (t not in f1.reader or f0.reader[t] != f1.reader[t])]
     tbad += sorted(set(f1.reader.keys()) - set(f0.reader.keys()))
@@ -254,8 +285,58 @@ def verify(orig, out, chars):
     if unmapped or blank:
         issues.append(f'charset: unmapped={len(unmapped)} {unmapped[:10]} blank={len(blank)} {blank[:10]}')
     summary = {'glyphs_before': n0, 'glyphs_after': len(o1), 'glyf_bad': gbad, 'metrics_bad': mbad, 'cmap_bad': cbad,
-               'charset': len(chars), 'unmapped': len(unmapped), 'blank': len(blank), 'out_sha256': sha(r1)}
+               'charset': len(chars), 'unmapped': len(unmapped), 'blank': len(blank), 'remapped': len(remap),
+               'remap_bad': rbad, 'out_sha256': sha(r1)}
     return issues, summary
+
+
+# ---------- manifest + render probe (validate-font-atlas.mjs records for a vector font)
+def manifest(orig, out, chars, remap, atlas_out, coverage_out, probe_png=None, probe_lines=(), cols=64):
+    """FONT_ATLAS_MANIFEST.tsv rows on a virtual em grid (one upem x line-height cell per code point; no raster atlas
+    exists) with the real glyph id / bearings / advance, one row per charset char and per remap slot code point;
+    FONT_COVERAGE.tsv one row per code point. render_probe = FreeType renders a non-blank bitmap (whitespace exempt).
+    probe_png: per probe line the original font, the new font, and (with remap) the slot-encoded line in the new font."""
+    from PIL import Image, ImageDraw
+    issues, _ = verify(orig, out, chars, remap)
+    if issues:
+        raise SystemExit(f'verify failed, no manifest: {issues}')
+    r0, r1 = Path(orig).read_bytes(), Path(out).read_bytes()
+    f1 = font(r1)
+    cm, gid, hm, gl = f1.getBestCmap(), f1.getReverseGlyphMap(), f1['hmtx'], f1['glyf']
+    upem, lh = f1['head'].unitsPerEm, f1['hhea'].ascent - f1['hhea'].descent
+    pil = ImageFont.truetype(io.BytesIO(r1), 32)
+    cps = sorted({ord(c) for c in set(chars) | set(remap.values())} | set(remap))
+    hdr = ['codepoint', 'character', 'glyph_id', 'atlas_page', 'atlas_width', 'atlas_height', 'x', 'y', 'width', 'height',
+           'bearing_x', 'bearing_y', 'advance_x', 'line_height', 'padding', 'uv_origin', 'source_sha256', 'target_sha256',
+           'roundtrip_status', 'render_probe_status', 'status', 'notes']
+    rows, rows_n = [], (len(cps) + cols - 1) // cols
+    for i, cp in enumerate(cps):
+        c, nm = chr(cp), cm[cp]
+        g = gl[nm]
+        bb = pil.getbbox(c)
+        ok = c.isspace() or c in BLANK_OK or (bb[2] > bb[0] and bb[3] > bb[1])
+        note = f'virtual em grid; slot for {remap[cp]}' if cp in remap else 'virtual em grid'
+        rows.append([f'U+{cp:04X}', c if c.isprintable() and not c.isspace() else '', gid[nm], 0, cols * upem,
+                     rows_n * lh, (i % cols) * upem, (i // cols) * lh, upem, lh, hm[nm][1],
+                     g.yMax if g.numberOfContours else 0, hm[nm][0], lh, 0, 'top-left', sha(r0), sha(r1), 'pass',
+                     'pass' if ok else 'fail', 'verified' if ok else 'blocked', note])
+    Path(atlas_out).write_text('\t'.join(hdr) + '\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows),
+                               encoding='utf-8')
+    Path(coverage_out).write_text('codepoint\tcharacter\tstatus\n' + ''.join(f'{r[0]}\t{r[1]}\t{r[20]}\n' for r in rows),
+                                  encoding='utf-8')
+    bad = [r[0] for r in rows if r[19] != 'pass']
+    if probe_png and probe_lines:
+        p0, p1 = ImageFont.truetype(io.BytesIO(r0), 32), pil
+        slot = {v: chr(k) for k, v in remap.items()}
+        strips = []
+        for ln in probe_lines:
+            strips += [(p0, ln), (p1, ln)] + ([(p1, ''.join(slot.get(c, c) for c in ln))] if remap else [])
+        im = Image.new('RGB', (max(int(f.getlength(t)) for f, t in strips) + 20, 44 * len(strips) + 10), 'white')
+        d = ImageDraw.Draw(im)
+        for k, (f, t) in enumerate(strips):
+            d.text((10, 6 + 44 * k), t, font=f, fill='black')
+        im.save(probe_png)
+    return {'rows': len(rows), 'render_fail': len(bad), 'remap_rows': len(remap), 'out_sha256': sha(r1)}
 
 
 # ---------- selftest (system fonts only; no title data)
@@ -331,6 +412,21 @@ def selftest():
         bad = d / 'tampered.ttf'; bad.write_bytes(b)
         iss, _ = verify(orig, bad, cs_)
         assert iss and 'glyf=1' in iss[0], iss
+
+        # --remap: slot 'B' (an original char) is re-pointed to the appended Hangul glyph
+        mp = d / 'map.tsv'; mp.write_text('char\tsjis\tslot\n가\t0000\tB\n', encoding='utf-8')
+        out3 = d / 'remap.ttf'
+        m = build(orig, malgun, out3, ['A'], remap=load_remap(mp))
+        f3 = font(out3.read_bytes())
+        assert m['remapped'] == 1 and f3.getBestCmap()[ord('B')] == f3.getBestCmap()[ord('가')] == 'uniAC00', m
+        iss, summ = verify(orig, out3, ['A'], load_remap(mp))
+        assert not iss and summ['remap_bad'] == 0, iss
+        iss, _ = verify(orig, out3, ['A'])
+        assert iss and 'cmap=' in iss[0], iss  # without the map the changed slot entry is reported
+        s = manifest(orig, out3, ['A'], load_remap(mp), d / 'atlas.tsv', d / 'cov.tsv', d / 'p.png', ['A가'])
+        rows = (d / 'atlas.tsv').read_text(encoding='utf-8').splitlines()
+        assert s == {'rows': 3, 'render_fail': 0, 'remap_rows': 1, 'out_sha256': sha(out3.read_bytes())}, s
+        assert [r.split('\t')[0] for r in rows[1:]] == ['U+0041', 'U+0042', 'U+AC00'] and (d / 'p.png').exists()
     print('selftest ok')
 
 
@@ -343,8 +439,13 @@ def main():
     b.add_argument('--dy', type=float, default=0.0, help='baseline shift in original font units')
     v = sub.add_parser('verify')
     v.add_argument('--orig', required=True); v.add_argument('--out', required=True)
-    for p in (b, v):
+    mf = sub.add_parser('manifest')
+    mf.add_argument('--orig', required=True); mf.add_argument('--out', required=True)
+    mf.add_argument('--atlas-out', required=True); mf.add_argument('--coverage-out', required=True)
+    mf.add_argument('--probe-png'); mf.add_argument('--probe-text', help='UTF-8 file, one probe line per line')
+    for p in (b, v, mf):
         add_charset_args(p)
+        p.add_argument('--remap', help='sjis_remap map TSV: re-point each slot code point to its char glyph')
     sub.add_parser('selftest')
     a = ap.parse_args()
     if MISSING:
@@ -354,11 +455,17 @@ def main():
         raise SystemExit(f'missing library: {MISSING} (set GT_PYLIB)')
     if a.cmd == 'selftest':
         return selftest()
-    chars = charset_of(a)
+    remap = load_remap(a.remap) if a.remap else {}
+    chars = charset_of(a) if (a.chars or a.manifest or a.all_hangul or not remap) else []
+    if a.cmd == 'manifest':
+        lines = Path(a.probe_text).read_text(encoding='utf-8').splitlines() if a.probe_text else []
+        s = manifest(a.orig, a.out, chars, remap, a.atlas_out, a.coverage_out, a.probe_png, lines)
+        print(json.dumps(s))
+        sys.exit(1 if s['render_fail'] else 0)
     if a.cmd == 'build':
-        m = build(a.orig, a.donor, a.out, chars, a.scale, a.dy)
+        m = build(a.orig, a.donor, a.out, chars, a.scale, a.dy, remap)
         print(json.dumps({k: v for k, v in m.items() if k != "added_codepoints"}))
-    iss, summ = verify(a.orig, a.out, chars)
+    iss, summ = verify(a.orig, a.out, chars, remap)
     print(json.dumps(summ))
     for i in iss:
         print('ISSUE', i)

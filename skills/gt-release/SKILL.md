@@ -38,7 +38,7 @@ description: "Release a QA-verified Korean game patch using the platform adapter
 - 사용자가 NSW에서 `빌드 생성` 또는 `패치 생성`이라고 하면 전담 `gt-nsw-build`로
   라우팅한다. 이 스킬은 그 결과를 받아 정식 릴리스 게이트를 계속 수행한다.
   진단 폴더·버전/candidate 하위 폴더·delta 적용기 패키지를 대신 만들지 않는다.
-- NSW의 exact 결과는 `<타이틀 루트>/_release/<한국어 제목> - <BASE_TITLE_ID>.zip` 하나이며 내부 entry는
+- NSW의 exact 결과는 `<타이틀 루트>/_release/<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip` 하나이며 내부 entry는
   `atmosphere/contents/<BASE_TITLE_ID>/romfs/<패치파일>` 및 선택적 `atmosphere/contents/<BASE_TITLE_ID>/exefs/main`이다. 입력은
   `40_build/layeredfs/<BASE_TITLE_ID>/romfs/`와 선택적 `exefs/main`이다. `romfs/` 단독 root,
   `<UPDATE_TITLE_ID>.zip`, `*.gldelta`, `apply_patch.py`, NSP/XCI/키가 있으면 실패한다.
@@ -46,12 +46,18 @@ description: "Release a QA-verified Korean game patch using the platform adapter
   `SHA256SUMS.txt`, `RELEASE_PACKAGE.json`을 그 바로 아래에 두고 버전·candidate 하위 폴더는 만들지 않는다.
   교체된 이전 ZIP은 지우지 않고 `_release/superseded/`로 옮겨 이전 이름을 유지한다(생성기가 `--replace` 때 자동 수행).
   예전 위치(`_work/<ID>/60_release/`, `_work/<ID>/40_build/releases/`)는 legacy로, 검증기가 `_release/`를 먼저 찾고 없을 때만 경고와 함께 읽는다. legacy 프로젝트는 다음 릴리스 때 `_release/`로 옮긴다. `RELEASE_PACKAGE.json`의 `archive_path`는 타이틀 루트 기준 `_release/<파일명>`이다.
-- **파일명(기본값)**: `release:package:nsw`는 추가 플래그 없이 `<한국어 제목> - <BASE_TITLE_ID>.zip`을 만든다
-  (예: `지뢰계 마법소녀 사쿠라 - 01006D202294E000.zip`). 한국어 제목은 `--korean-title` → 타이틀 루트의 빈
+- **파일명(기본값)**: `release:package:nsw`는 추가 플래그 없이 `<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip`을 만든다
+  (예: `지뢰계 마법소녀 사쿠라 - 01006D202294E000 - v0.0.1.zip`). 한국어 제목은 `--korean-title` → 타이틀 루트의 빈
   한국어 라벨 폴더(`<타이틀 루트>/<한국어 제목>/`) → `PROJECT.md`의 `- Korean title:` 순서로 정하고, 모두 없으면
   fail closed로 중단한다. Windows 금지 문자(`\ / : * ? " < > |`)와 `[Title ID]` 표기는 지우고 `~ ∬ ,` 등은 유지한다.
   Title ID 접미사는 필수이며 검증기가 프로젝트 Title ID와 대조한다. `<BASE_TITLE_ID>.zip`은 `--legacy-name`일 때만 쓴다.
-  Steam/PC도 같은 규칙으로 `<설치 루트>/_release/<한국어 제목> - <project-id>.zip`이다(제목은 `PROJECT.md`/`--korean-title`).
+  Steam/PC도 같은 규칙으로 `<설치 루트>/_release/<한국어 제목> - <project-id> - <패치 버전>.zip`이다(제목은 `PROJECT.md`/`--korean-title`).
+- **패치 버전(필수, 사용자 규칙 2026-11-19)**: `게임 이름 - titleID - patch version.zip`. 버전은 `--patch-version vX.Y.Z` →
+  `_release/RELEASE_NOTES.md`의 `3. 패치 버전 - vX.Y.Z` 순서로 정하고, 둘 다 없으면 fail closed로 중단한다. 그래서
+  릴리스 노트(§3, `npm run release:notes`)를 **패키징보다 먼저** 쓰고, 파일명과 노트의 버전이 늘 같게 한다. 형식은
+  `v` + 숫자 점 구분(`v0.0.1`, 숫자만 주면 `v`를 붙임)이고 빌드 번호(`r11`)·날짜는 쓰지 않는다. 새 버전으로 다시
+  패키징하면 이전 버전 ZIP과 규칙 이전 이름(`<한국어 제목> - <ID>.zip`)은 `superseded/`로 옮긴다(bytes가 같으면 rename).
+  검증기는 규칙 이전 이름을 legacy 경고와 함께만 읽는다.
 
 ## 절차
 
@@ -67,6 +73,7 @@ description: "Release a QA-verified Korean game patch using the platform adapter
    npm run release:validate:nsw -- --project-root "<타이틀 루트>/_work/<BASE_TITLE_ID>"
    ```
    - 한국어 제목을 자동으로 정할 수 없으면 두 명령에 `--korean-title "<한국어 제목>"`을 함께 넘긴다.
+   - 패치 버전은 먼저 쓴 `RELEASE_NOTES.md`에서 읽는다. 노트 없이 패키징하려면 `--patch-version vX.Y.Z`를 넘긴다.
    - Steam/PC는 `platforms/steam/release.md`의 공용 패키저로 `40_build/overlay/`와
      `PATCH_MANIFEST.tsv`를 검증해 `patch/` root의 canonical ZIP을 만든다.
 
@@ -146,6 +153,8 @@ description: "Release a QA-verified Korean game patch using the platform adapter
    휴지통에 보낸다. 휴지통 실패 시 영구 삭제로 폴백하지 않는다.
    단순한 `tmp` glob 삭제, active 세션 삭제, 릴리스·QA·cleanup 증거 삭제는 금지한다.
    상태 변경 시 `--review-archive`로 재검토하고 승인을 초기화한다.
+   사용자가 "릴리스 최종본만 유지(영구 삭제)"를 골랐다면 새 ZIP 검증 직후 `gt-project-cleanup` §6대로 그 타이틀의
+   이전 릴리스·옛 빌드 ZIP·해시 동일 사본과 CRC가 확인된 원본 압축본을 지우고 삭제 목록 TSV를 남긴다.
 7. **커밋(선택)**: 저장소 추적 대상(번역 TSV·용어집·문서)만 명시적 allowlist로 커밋
    (`common/SAFETY.md`의 git 규칙 — `git add .` 금지, 롬/키/추출물/빌드 산출물 제외).
 8. **마지막 `_release` 재검증**: 정리·커밋까지 끝난 **릴리스 실행의 마지막 단계**로 `_release/`를 다시 열어 ZIP(또는

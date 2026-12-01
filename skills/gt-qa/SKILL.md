@@ -87,6 +87,12 @@ description: "Integrated game-translation QA after text and conditional image re
 9. **갭 수정**: 문제를 배치·폰트·이미지·런타임·환경으로 분리하고 해당 branch로 되돌린다.
    런타임 실패는 깨끗한 원본에서 재빌드하며, 실패한 candidate/세션/로그를 새 복사본으로
    쌓지 않는다. 결과·제한·재시작 조건을 `HANDOFF.md`에 append-only로 남긴다.
+   - **Eden 수정 루프**: 세션은 타이틀마다 따로 쓴다(다른 타이틀 세션 재사용 금지). 시험 candidate는 그 Title ID load
+     root의 유일한 활성 항목이고 이전 항목은 `retired_load`로 옮긴다. 결함 → 해당 branch 수정 → 깨끗한 원본에서
+     `integrated_r<N+1>` 빌드 → 같은 경로 재시험(r1→r2…)을 완수까지 반복한다. 정적 QA를 통과해도 화면에서만 드러나는
+     결함(잘림·누락 텍스처·이름 바이트 절단)이 있으므로 릴리스 전 Eden 확인을 건너뛰지 않는다.
+   - **판정 보고에 범위를 나눠 적는다**: 런타임으로 실제 본 화면과 정적 검증만 한 화면(갤러리·엔딩·도달 못 한 화면 등)을
+     따로 나열한다. 정적만 본 화면을 런타임 PASS로 쓰지 않는다.
 10. **상태 기록**: `QA_REPORT.md`, `50_test/TEST_LOG.md`, build/test manifest에
    `PASS (bench)`, `PASS (mcp-smoke)`, `PASS (official-release-runtime)`,
    `PENDING_RUNTIME`, `PENDING (hardware)`를 분리 기록한다. `PASS (runtime)`은 검증된

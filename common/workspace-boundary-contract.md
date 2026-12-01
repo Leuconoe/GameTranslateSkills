@@ -5,7 +5,7 @@
 폴더, 타이틀 루트 직속 위치나 다른 `_work` 프로젝트는 출력 경로가 아니다.
 
 **유일한 예외는 릴리스 폴더 `<TITLE_ROOT>/_release/`다**(`_work/` 옆, 프로젝트 루트 기준 `../../_release`).
-`release:package:nsw`/`release:package:steam`만 이곳에 canonical ZIP(기본 `<한국어 제목> - <PROJECT_ID>.zip`)·
+`release:package:nsw`/`release:package:steam`만 이곳에 canonical ZIP(기본 `<한국어 제목> - <PROJECT_ID> - <패치 버전>.zip`)·
 `RELEASE_NOTES.md`·`INSTALL.md`·`SHA256SUMS.txt`·`RELEASE_PACKAGE.json`·`screenshots/`·`superseded/`를 쓴다.
 `_release/`나 그 하위가 link/junction이면 실패하고, `release` 외 stage의 출력은 여기로 쓸 수 없다. 대표 캡처는
 `50_test` 증거에서 복사(이동 금지)해 `screenshots/NN_<what>.png`로 둔다. 예전 프로젝트 내부 위치
@@ -53,7 +53,7 @@ npm run project:boundary -- --project-root "<타이틀 루트>/_work/<PROJECT_ID
 | 구역 | 경로 | 넣는 것 |
 |---|---|---|
 | 타이틀 작업 | `_titles/<상태 폴더>/<타이틀 루트>/_work/<PROJECT_ID>/` (상태 폴더는 아래 **타이틀 상태 폴더** 참고) | 위 기능별 write root 산출물. 런타임 캡처는 `50_test/` 아래 |
-| 타이틀 릴리스 | `_titles/<상태 폴더>/<타이틀 루트>/_release/` | canonical `<한국어 제목> - <PROJECT_ID>.zip`, RELEASE_NOTES·SHA256SUMS·RELEASE_PACKAGE, `screenshots/`, `superseded/` |
+| 타이틀 릴리스 | `_titles/<상태 폴더>/<타이틀 루트>/_release/` | canonical `<한국어 제목> - <PROJECT_ID> - <패치 버전>.zip`, RELEASE_NOTES·SHA256SUMS·RELEASE_PACKAGE, `screenshots/`, `superseded/` |
 | 공용 도구 | `_tools/` | 여러 타이틀이 함께 쓰는 도구·에뮬레이터·MCP 세션. 게임 산출물은 두지 않음 |
 | 업로드본 | `_upload/<게임명> [<Title ID>]/` | 사용자가 요청한 배포 ZIP 사본·README·대표 스크린샷 |
 | 보관 | `_tools/_archive/<YYYYMMDD>/` | 끝난 정리·감사 기록, 타이틀을 특정할 수 없는 과거 자료 |

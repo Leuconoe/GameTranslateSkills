@@ -30,6 +30,8 @@ text handoff 또는 `font_status=verified`가 없으면 이미지 안의 텍스�
    일부만 `required`로 잡고 나머지를 미루지 않는다. 사용자가 범위를 줄인 경우에만 그 지시와 제외 목록을 기록한다.
    모든 컨테이너(번들·아카이브·data 파일·sprite atlas)를 순회해 inventory하고, 디코드·재인코딩이 막힌 포맷도 해독·
    변환 경로를 만드는 것까지가 작업이다. 막힌 포맷을 이유로 대상에서 빼지 말고 `BLOCKED`와 시도 근거로 남긴다.
+   - 파일 이름으로 안 보이는 이미지(튜토리얼 팝업·힌트 카드 등)는 스크립트가 이미지에 붙이는 별칭(alias)·리소스
+     선언을 따라가 실제 컨테이너 엔트리를 찾는다. 컨테이너 안에 박힌 텍스처도 스캔한다(예: `tid_image.py scan`).
 2. **이미지 전수 inventory**: 경로·stable key·포맷·canvas·색상 모드·alpha·압축·mip·
    원본 SHA-256·언어 variant·runtime consumer를 기록한다. 아틀라스는 page·x/y·width/
    height·padding·UV 원점·sprite/region ID까지 기록한다.

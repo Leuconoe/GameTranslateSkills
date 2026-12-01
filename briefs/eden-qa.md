@@ -1,6 +1,6 @@
 # Eden 짧은 런타임 QA (vars: P, TID, CANDIDATE, PREFIX, TAG; optional RELEASE=yes)
 
-상시 런타임 승인 범위다. 보고는 한국어 15줄 이내: 판정(완수/미완수), 체크리스트, 결함+캡처 경로, (릴리스 시) ZIP 경로·SHA-256·크기.
+상시 런타임 승인 범위다. 보고는 한국어 15줄 이내: 판정(완수/미완수), 체크리스트, 결함+캡처 경로, 런타임 확인 화면 / 정적만 본 화면 구분, (릴리스 시) ZIP 경로·SHA-256·크기.
 
 1. 읽기: RESUME.md State 줄, `P\50_test\eden\ROUTE.json`(있으면), `E:\NSW\AGENTS.md`의 Eden/MCP 절.
 2. 도구는 공용 `scripts/eden/eden_tools.py`만 쓴다(eden-mcp venv python). 작업 폴더 `P\50_test\eden\broker`.

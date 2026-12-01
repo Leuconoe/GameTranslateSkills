@@ -131,6 +131,23 @@ npm run project:cleanup -- --project-root "<프로젝트 루트>" --review-archi
    휴지통으로, 초과분은 사용자가 정한 방식(영구 삭제라면 `10_extract`부터)으로 처리하고 항목별 receipt를 남긴다.
 5. **기록**: `FINAL_HANDOFF.md`에 실제 결과를 덧붙이고 `HANDOFF.md`에 링크 한 줄을 남긴다.
 
+## 6. 릴리스 최종본만 유지 (사용자 opt-in, 영구 삭제)
+
+사용자가 디스크 확보를 위해 "릴리스 최종본만 남기고 영구 삭제"를 명시적으로 고른 경우에만 적용한다(이 선택이 없으면
+위 아카이브·휴지통 절차가 기본이다). 휴지통은 공간을 비우지 않으므로 이 모드는 영구 삭제다.
+
+- **언제**: 새 릴리스 ZIP이 `release:validate:*`로 검증된 직후, 그 타이틀만.
+- **삭제 대상**: 그 타이틀의 이전 버전 릴리스 ZIP(`_release`의 낮은 버전·`_release/superseded`), `40_build/superseded|retired`의
+  옛 빌드 ZIP, 최종 ZIP과 SHA-256이 같은 작업 사본. 해시가 다른 ZIP은 용도를 확인하기 전에는 남긴다.
+- **원본 압축본**(NSP/XCI를 담은 zip·z01·7z·rar): 풀린 NSP/XCI의 CRC-32가 압축 엔트리 CRC(`unzip -v`, 7-Zip
+  `l -slt`)와 같을 때만 지운다. 분할 압축은 조각 전부를 함께 지운다.
+- **절대 지우지 않음**: NSP/XCI/NSZ 자체(유일한 사본일 수 있음), 보호 타이틀·다른 작업자가 맡은 타이틀, active Eden load
+  트리, 번역 원본·manifest·QA/cleanup 증거.
+- **기록**: 지운 목록(경로·크기·SHA-256 또는 CRC·사유)을 `<workspace>/_tools/_archive/<YYYYMMDD>/CLEANUP_DELETED_<title>.tsv`에
+  UTF-8로 쓴다(Python은 `PYTHONIOENCODING=utf-8`; cp949 콘솔 출력을 리다이렉트하면 다시 읽을 수 없다). 확보 용량을
+  보고한다.
+- 작업 파일 일반 규칙(삭제 대신 `superseded/`)은 그대로다. 이 절은 릴리스 ZIP·원본 압축본에만 해당한다.
+
 ## 완료 기준
 
 - [ ] 기본 실행은 파일 이동·삭제 없이 계획만 생성함

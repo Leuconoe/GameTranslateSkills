@@ -147,7 +147,7 @@ manifest·번역표·staging을 동시에 쓰지 않는다.
   남은 `*.tmp.*`도 같은 곳으로 옮긴다. `PROJECT.md` 상태 필드는 재개 시점 실제 산출물 기준으로 고친다.
 - 브리프의 경로가 실제 프로젝트와 다르면(예: `_working`에 빈 껍데기 폴더만 있고 본체는 다른 곳)
   에이전트는 실제 위치를 보고하고, 코디네이터는 레지스트리와 폴더 위치를 하나로 정리한다.
-- 에이전트가 내용상 번역을 보류한 행은 코디네이터가 원문으로 직접 확인한 뒤 사용자에게 알리고,
+- 보류(HELD) 행은 코디네이터가 원문으로 직접 확인한 뒤 사용자에게 알리고,
   `gt-text-translate`의 HELD 인계 절차를 따른다. 보류가 있어도 **멈추지 않는다**: 상태값을
   `translated_with_held`로 바꾸고 해당 타이틀의 다음 단계와 다음 게임 번역을 바로 배정한다.
   사용자가 보류 행 번역을 돌려주면 그때 `import-held`로 병합하고 재검증·재패키징한다.
@@ -305,10 +305,10 @@ exact 파일만 승인 후보로 삼는다. 미등록 managed-root 파일은 자
 진단 후보 생성으로 해석하지 않는다. 플랫폼 어댑터의 canonical 배포 패키지를 생성하는
 요청으로 라우팅한다. NSW에서는 전담 `gt-nsw-build`와 `platforms/nsw/release.md`를 적용하여
 `40_build/layeredfs/<BASE_TITLE_ID>/romfs/`와 선택적 `exefs/main`의 검증된 패치 파일을 입력하고,
-`<타이틀 루트>/_release/<한국어 제목> - <BASE_TITLE_ID>.zip`(`_work/` 옆 `_release/`, 대표 캡처는 `_release/screenshots/`) 안에
+`<타이틀 루트>/_release/<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip`(`_work/` 옆 `_release/`, 대표 캡처는 `_release/screenshots/`) 안에
 `atmosphere/contents/<BASE_TITLE_ID>/romfs/<패치파일>` 및 선택적 `atmosphere/contents/<BASE_TITLE_ID>/exefs/main` 구조를 만든다. ZIP은 SD 카드 루트에 풀어 덮어쓴다. 별도 Python 적용기, `*.gldelta`,
 버전/candidate 하위 폴더, Title ID 없는 게임명 ZIP은 허용하지 않는다(기본 이름은
-`<한국어 제목> - <BASE_TITLE_ID>.zip`, 한국어 제목을 정할 수 없으면 fail closed). 릴리스 완료 게이트가 아직
+`<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip`, 한국어 제목을 정할 수 없으면 fail closed). 릴리스 완료 게이트가 아직
 충족되지 않았다면 같은 canonical 형식의 `review_candidate`로 만들 수 있지만 경로·이름·
 ZIP root 계약은 완화하지 않고 `release_status`도 `released`로 올리지 않는다. 정식 릴리스
 요청이면 `gt-nsw-build`가 검증한 canonical ZIP을 `gt-release`로 인계해 나머지 QA·문서·
@@ -316,7 +316,7 @@ ZIP root 계약은 완화하지 않고 `release_status`도 `released`로 올리�
 
 Steam/PC에서 같은 표현은 `platforms/steam/release.md`의 canonical package 생성으로
 라우팅한다. 입력은 재배포 원장이 검증한 `40_build/overlay/`, 출력은
-`<설치 루트>/_release/<한국어 제목> - <project-id>.zip`, ZIP root는 `patch/`다. 다음 공용 명령을 사용하며 원본
+`<설치 루트>/_release/<한국어 제목> - <project-id> - <패치 버전>.zip`, ZIP root는 `patch/`다. 다음 공용 명령을 사용하며 원본
 게임 assembly/asset/archive/executable은 패키징하지 않는다.
 
 ```text

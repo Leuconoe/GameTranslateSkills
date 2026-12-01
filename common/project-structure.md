@@ -35,7 +35,7 @@
 ## 2. 표준 폴더 구조
 
 ```text
-<타이틀 루트>/_release/    릴리스 폴더(프로젝트 밖, `_work/` 옆): `<한국어 제목> - <ID>.zip` / RELEASE_NOTES.md /
+<타이틀 루트>/_release/    릴리스 폴더(프로젝트 밖, `_work/` 옆): `<한국어 제목> - <ID> - <패치 버전>.zip` / RELEASE_NOTES.md /
                            INSTALL.md / SHA256SUMS.txt / RELEASE_PACKAGE.json / screenshots/NN_<what>.png / superseded/
 _work/<프로젝트 ID>/
   PROJECT.md               타이틀·버전·엔진·정책

@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPrompt, compositeRegion } from '../scripts/codex-imagegen.mjs';
+import { buildAgyPrompt, buildPrompt, compositeRegion, providerCommand } from '../scripts/codex-imagegen.mjs';
+
+test('each provider gets its own command; agy is told to use its image subagent on in.png', () => {
+  const opts = { prompt: 'P', work: 'W', timeoutSec: 600, codex: 'codex', agy: 'agy.exe' };
+  const [c, cargs] = providerCommand('codex', opts);
+  assert.equal(c, 'codex');
+  assert.deepEqual(cargs.slice(0, 1), ['exec']);
+  assert.ok(cargs.indexOf('P') < cargs.indexOf('-i'));
+  const [a, aargs] = providerCommand('agy', opts);
+  assert.equal(a, 'agy.exe');
+  assert.deepEqual(aargs, ['-p', 'P', '--dangerously-skip-permissions', '--print-timeout', '600s']);
+  assert.throws(() => providerCommand('nope', opts), /unknown imagegen provider/);
+  assert.match(buildAgyPrompt({ ja: 'あ', ko: '아', width: 8, height: 8 }), /image-generator subagent.*in\.png.*out\.png/s);
+});
 
 test('prompt names the text swap, canvas and output file', () => {
   const p = buildPrompt({ ja: 'ノーマルED', ko: '노멀 ED', style: 'white outline', width: 64, height: 32 });

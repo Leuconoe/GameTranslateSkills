@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Reusable Codex imagegen broker: one call = one imagegen edit attempt on one image.
+// Reusable imagegen broker: one call = one imagegen edit attempt on one image.
 // usage: node scripts/codex-imagegen.mjs --src <png> --out <png> --ja "<JA>" --ko "<KO>"
 //          [--style "<fill/outline/shadow notes>"] [--region x,y,w,h] [--receipt <jsonl>] [--attempt N]
-//          [--timeout-sec 600] [--codex codex]
-// - Runs `codex exec` in a bracket-free temp dir (the Codex sandbox can't start a shell under [...] paths).
+//          [--timeout-sec 600] [--providers codex,agy] [--codex codex] [--agy <agy.exe>]
+// - Providers are tried in order until one returns an image (default codex -> agy). A provider that returns
+//   no image (rate limit, login, missing tool) is a preflight failure, not an attempt; the next one is tried.
+// - Runs each provider in a bracket-free temp dir (the Codex sandbox can't start a shell under [...] paths).
 // - Resizes the result to the source canvas; with --region only that rectangle is taken from the result,
 //   every other pixel (and the source alpha outside it) is kept byte-identical.
 // - Appends one JSON line to --receipt (provenance) and prints one JSON line. Exit 1 if no image came back
@@ -27,6 +29,28 @@ export function buildPrompt({ ja, ko, style, width, height }) {
     + 'Save the result as out.png in the current directory. Reply only with the saved path.';
 }
 
+// Antigravity CLI: its image-generator subagent does the edit; same task text, explicit input/output names.
+export const buildAgyPrompt = (args) => `Use the image-generator subagent. The input image is ./in.png. ${buildPrompt(args)}`;
+
+const DEFAULT_AGY = path.join(process.env.LOCALAPPDATA ?? '', 'agy', 'bin', 'agy.exe');
+
+export function providerCommand(name, { prompt, work, timeoutSec, codex, agy }) {
+  if (name === 'codex') {
+    // -i is variadic and would swallow a trailing prompt, so the prompt goes first.
+    return [codex, ['exec', '--skip-git-repo-check', '-s', 'workspace-write', '-C', work, prompt, '-i', path.join(work, 'in.png')]];
+  }
+  if (name === 'agy') {
+    return [agy, ['-p', prompt, '--dangerously-skip-permissions', '--print-timeout', `${timeoutSec}s`]];
+  }
+  throw new Error(`unknown imagegen provider: ${name}`);
+}
+
+export function newestPng(work) {
+  const pngs = fs.readdirSync(work).filter((f) => f.toLowerCase().endsWith('.png') && f !== 'in.png');
+  return pngs.includes('out.png') ? 'out.png' : pngs.sort((a, b) =>
+    fs.statSync(path.join(work, b)).mtimeMs - fs.statSync(path.join(work, a)).mtimeMs)[0];
+}
+
 export function compositeRegion(src, gen, region) {
   const out = Buffer.from(src.rgba);
   const [x0, y0, w, h] = region;
@@ -48,26 +72,34 @@ function main() {
   const region = option(args, 'region')?.split(',').map(Number);
   const receipt = option(args, 'receipt');
   const attempt = Number(option(args, 'attempt') ?? 1);
-  const timeoutMs = Number(option(args, 'timeout-sec') ?? 600) * 1000;
+  const timeoutSec = Number(option(args, 'timeout-sec') ?? 600);
+  const providers = (option(args, 'providers') ?? 'codex,agy').split(',').map((s) => s.trim()).filter(Boolean);
   const codex = option(args, 'codex') ?? 'codex';
+  const agy = option(args, 'agy') ?? DEFAULT_AGY;
 
   const srcBuf = fs.readFileSync(src);
   const srcImg = decodePngRgba(srcBuf);
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-imagegen-'));
-  fs.copyFileSync(src, path.join(work, 'in.png'));
-  const prompt = buildPrompt({ ja, ko, style, width: srcImg.width, height: srcImg.height });
-  // -i is variadic and would swallow a trailing prompt, so the prompt goes first.
-  const run = spawnSync(codex, ['exec', '--skip-git-repo-check', '-s', 'workspace-write', '-C', work,
-    prompt, '-i', path.join(work, 'in.png')], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
-
-  const pngs = fs.readdirSync(work).filter((f) => f.toLowerCase().endsWith('.png') && f !== 'in.png');
-  const genName = pngs.includes('out.png') ? 'out.png' : pngs.sort((a, b) =>
-    fs.statSync(path.join(work, b)).mtimeMs - fs.statSync(path.join(work, a)).mtimeMs)[0];
+  const base = { ja, ko, style, width: srcImg.width, height: srcImg.height };
+  const tries = [];
+  let work;
+  let genName;
+  let provider;
+  let prompt;
+  for (const name of providers) {
+    work = fs.mkdtempSync(path.join(os.tmpdir(), `gt-imagegen-${name}-`));
+    fs.copyFileSync(src, path.join(work, 'in.png'));
+    prompt = name === 'agy' ? buildAgyPrompt(base) : buildPrompt(base);
+    const [cmd, argv] = providerCommand(name, { prompt, work, timeoutSec, codex, agy });
+    const run = spawnSync(cmd, argv, { cwd: work, encoding: 'utf8', timeout: timeoutSec * 1000, windowsHide: true });
+    genName = newestPng(work);
+    tries.push({ provider: name, exit: run.status, error: run.error?.message,
+      tail: `${run.stdout ?? ''}${run.stderr ?? ''}`.slice(-600), work, image: Boolean(genName) });
+    if (genName) { provider = name; break; }
+  }
   const record = { time: new Date().toISOString(), src, src_sha256: sha256(srcBuf), ja, ko, style, region,
-    attempt, prompt, codex_exit: run.status, codex_error: run.error?.message,
-    codex_tail: `${run.stdout ?? ''}${run.stderr ?? ''}`.slice(-600), work };
+    attempt, providers, provider, prompt, tries, work };
   if (!genName) {
-    record.result = 'no-image (preflight failure, not counted as an attempt)';
+    record.result = 'no-image (preflight failure on every provider, not counted as an attempt)';
   } else {
     const genBuf = fs.readFileSync(path.join(work, genName));
     const gen = decodePngRgba(genBuf);
@@ -83,7 +115,7 @@ function main() {
       raw_sha256: sha256(genBuf), raw_size: [gen.width, gen.height], out, out_sha256: sha256(outBuf) });
   }
   if (receipt) fs.appendFileSync(receipt, `${JSON.stringify(record)}\n`);
-  console.log(JSON.stringify({ result: record.result, out: record.out, out_sha256: record.out_sha256 }));
+  console.log(JSON.stringify({ result: record.result, provider, out: record.out, out_sha256: record.out_sha256 }));
   process.exit(record.result === 'ok' ? 0 : 1);
 }
 

@@ -13,6 +13,11 @@ Artemis 전용 내용(pf8 포맷, 마운트 순서, AST 스크립트, 폰트, wo
 | GARbro | `$GT_TOOLS/GARbro/<version>/` | 다수 VN 아카이브 포맷의 탐색·추출. GUI 탐색은 조사용이며, 재현 가능한 추출 단계는 CLI/스크립트로 기록 |
 | msg-tool | `$GT_TOOLS/msg-tool/` | VN 스크립트/메시지 포맷의 텍스트 추출·재주입 CLI |
 | pfs-rs | `$GT_TOOLS/pfs-rs-v<ver>-win_x64/pfs-rs.exe` | Artemis PFS 아카이브의 추출·검증 CLI (리팩 주의점은 `engines/artemis`) |
+| wordwrap | `engines/vn-common/tools/wordwrap.py` | 글자 단위 자동 줄바꿈 엔진용 단어 경계 사전 줄바꿈 코어(advance·폭·토큰·줄바꿈 토큰을 엔진 쪽에서 넘김). `hard=True`면 모델의 모든 줄바꿈을 명시 토큰으로 고정(실제 상자가 모델 폭보다 넓을 수 있을 때 — 폭은 실측 하한으로). 기본값(False)은 기존 동작. 사용처: `engines/shin/tools/msgwrap.py`, MAGES 어댑터 |
+| raster_typeset | `engines/vn-common/tools/raster_typeset.py` | 평면·픽셀 UI 스프라이트의 구운 글자 교체 헬퍼: 원문 검출(dev/edge/light/dark/alpha), 지우기(rowfill/runfill/inpaint/clear), Galmuri류 정수배 픽셀 렌더·외곽선·행별 그라데이션, 벡터 렌더, roi 오버플로 검사(`place`가 `Overflow`). `selftest` 포함. 사용처: DanMachi 슈팅 `90_tools/scripts/typeset_ui.py` |
+| typeset_spec batch | `engines/vn-common/tools/typeset_spec.py batch <IT> [key...]` | `<IT>/source_png/<key>.png` + `<IT>/typeset/specs/<key>.tsv` → `typeset/{out,reports,proofs}` 일괄 조판. 재실행 키의 이전 산출물은 `typeset/superseded/<stamp>/`로 이동(삭제 없음). selftest 포함 |
+| bg_unmix | `engines/vn-common/tools/bg_unmix.py <src> <gen> <out> --bg #rrggbb --at x,y --box x0,y0,x1,y1` | 투명 로고 crop을 단색 배경 위에서 imagegen으로 편집한 결과를 최소 알파 unmix로 RGBA 복원해 원본의 지정 박스에만 붙임(박스 밖 바이트 동일). selftest 포함. 첫 사용: Sullyland 로고 부제 |
+| tid_finalize | `engines/vn-common/tools/tid_finalize.py <IT> [--out <dir>]... [--order key=argb]` | 편집 PNG → `<IT>/final/<C>`(TID, `.CL3@off` 내장 TID, `ROMFS/<rel>` PNG) + `reports/TYPESET_QA.tsv`. 블록 단위 재인코딩·페이로드 밖 바이트 동일·재디코딩 오차 검사. 이전 `final/`은 `superseded/final-<stamp>`. VB title-local finalize를 2026-11-30 승격(Sullyland). `prep <IT> <P>/10_extract <key...>|@IMAGE_PLAN.tsv`로 reference/source_png 준비, CPK 안 PNG(로고 썸네일)도 최종화(2026-12-01 Piofiore). selftest 포함 |
 
 - 어떤 도구든 출력은 프로젝트의 `10_extract`, `40_build/staging` 등 명시 경로로만 보낸다.
 - 리팩 도구가 있어도 **플랫폼 패키징 체인과 실기 검증이 없으면 installable build로 승격하지 않는다.**

@@ -13,6 +13,23 @@ Shin 계열 ADV 엔진의 Switch 빌드. 참고 도구 저장소: `DCNick3/shin`
 |---|---|
 | shin-tl v0.10.5 | FNT4 폰트·시나리오 처리. **FNT6은 지원하지 않는다** |
 | 프로젝트 FNT6 reader/writer | `90_tools/scripts/`에 직접 둔다. 무수정 재기록이 원본과 바이트 동일해야 한다 |
+| `tools/fnt4.py` | FNT4 v1 읽기·글리프 추가(기본 글리프를 가리키던 표 항목만 바꾸고 원본 blob은 그대로) |
+| `tools/sjis_slots.py` | 실행 파일의 SJIS 디코드/인코드 표 탐색·패치, 한글 → 빈 SJIS 슬롯 + 대리 한자 코드 맵 |
+| `tools/msgwrap.py` | 메시지 사전 줄바꿈: 엔진식 레이아웃(실제 advance, 괄호 매달린 들여쓰기, 」 등 행두 금칙 1자 끌어내림)을 흉내 내 단어 중간 줄바꿈 대신 마지막 공백을 `@r`로 바꾼다. 코어는 공용 `engines/vn-common/tools/wordwrap.py`(Shin 기본값만 이 파일에 둠) |
+
+ExeFS 리터럴 주의: 짧은 std::string은 컴파일러가 리터럴 앞부분만 메모리에서 복사하고 **끝 몇 바이트(+NUL)를
+MOVZ/MOVK 즉값으로 저장**할 수 있다(길이도 상수). 리터럴만 바꾸면 끝 글자가 원문 바이트와 섞여 엉뚱한 한자·자모로
+보인다(`세이브`→`세이冖`, `…니까?`→`…니事？`). 패치 도구는 이런 즉값 사슬을 찾아 새 꼬리 바이트로 고치고, 검증 read-back도
+같은 방식으로 문자열을 재구성해야 한다(새 문자열은 원래 바이트 길이 이하, 남는 곳은 NUL). `　`(U+3000)이 든 리터럴을
+`isprintable()`로 거르면 추출에서 빠진다.
+
+## 한글 SJIS 슬롯 (SNR이 Shift-JIS인 빌드)
+
+- SNR 문자열은 SJIS라 한글을 담을 수 없다. 코드 맵 하나를 모든 경로가 공유한다:
+  빈 슬롯(디코드 표에서 U+30FB 채움값, 81–84 행 제외) + 대리 코드포인트(JIS 밖, 글리프 없음, 본문 미사용 한자).
+- SNR은 문자 → 슬롯(shin-tl에 `SHIN_SJIS_OVERRIDES` TSV를 읽는 패치 필요), UTF-8 문자열(DB·ExeFS)은 문자 → 대리 한자,
+  실행 파일 디코드/인코드 표는 슬롯 ↔ 대리 한자, 폰트는 대리 한자(+실제 한글 코드포인트)에 새 글리프를 단다.
+- 정적 검증만 됐고 런타임은 미검증이다(2026-11 실전 1건).
 
 ## 폰트 (FNT6)
 
@@ -35,7 +52,25 @@ Shin 계열 ADV 엔진의 Switch 빌드. 참고 도구 저장소: `DCNick3/shin`
   CROSS 페이지는 NVN `.tex`(256 B 헤더, 형식 37=RGBA8 / 77=BC7, Tegra block-linear).
 - `tools/nvtex.py`: block-linear 해제·재배치, BC7은 바뀐 4x4 블록만 다시 인코딩한다(나머지 블록 바이트 보존, 무수정 재기록 동일).
   BC7 디코드/인코드에 `texture2ddecoder`·`etcpak`이 필요하다.
+  **주의(2026-11-23 수정)**: etcpak 0.9.x의 `compress_bc7`은 RGBA 입력이다. 이전 `put_rgba`는 BGRA로 바꿔 넘겨, 바뀐 BC7 블록의
+  R/B가 뒤바뀌었다(무수정 왕복 테스트로는 드러나지 않음). 그 전에 BC7 페이지를 고쳐 만든 빌드는 색을 다시 확인한다.
 - 교체 후에는 LZLR로 다시 압축해 원래 경로에 둔다. 스프라이트 표·페이지 수·크기는 바꾸지 않는다.
+- TXPL 페이지는 `.tex`만이 아니라 **무압축 DDS**(32비트 BGRA, 선형)일 수도 있다. `nvtex.page_rgba/page_put/page_header`가
+  `.tex`/DDS를 함께 처리하고, `pool_replace`는 같은 크기 페이지만 제자리 교체한다(오프셋·표 불변). BC1/BC2 `.tex`는 디코드 전용.
+- 스프라이트 표: `toff,tsize = u32 @+4,+8`. 구형은 `w,h,pages,count` + 12 B 항목, `PLT2`는 `ver,w,h,pages,count` + 20 B 항목.
+  항목 첫 u32는 **하위 u16 = 사용 플래그, 상위 u16 = 페이지 번호**(0이면 빈 슬롯), 이어서 `x,y,w,h` u16.
+- ADV `.txa`(TXA4 v2)·`.pic`(PIC4 v3)는 shin LZ77(플래그 바이트 LSB 우선, 역참조 u16 BE, **offset 12비트**, 길이 = 상위 4비트+3)로
+  8bpp 팔레트(256×RGBA) 이미지를 싣는다.
+- **PIC4 v3 (2026-11-24, `tools/pic4.py` decode/encode + `test_pic4.py`)**: 헤더 `magic,ver,file_size` u32, `origin_x,origin_y,w,h` u16,
+  `?,chunk_count,pic_id,?` u32, 청크 표(x,y u16 + off,size u32)는 0x24부터, 청크는 16바이트 정렬.
+  청크 머리 20 B = `flags, opaque_n, transparent_n, pad_words` u16 + `0` u32 + `w,h` u16 + `lz_size` u32, 이어서
+  (opaque_n+transparent_n)×`x0,y0,x1,y1` u16 그리기 사각형, `pad_words`×u16 0(데이터 16 B 정렬), 데이터.
+  데이터 = 팔레트 256×RGBA + 인덱스 면 h×align4(w) + (flags 2일 때) 알파 면 h×align4(w). flags 3(불투명 배경)은 알파 면이 없고,
+  `lz_size` 0이면 무압축 저장이다. 청크 픽셀 (i,j) = 그림 (x-1+i, y-1+j): 1 px 테두리는 필터용이고 사각형은 **안쪽 좌표**다.
+  엔진은 사각형 안만 그린다(불투명 사각형은 알파 255만, 나머지는 반투명). 따라서 글자를 바꿀 때는 사각형을 다시 만들어야 한다.
+  `pic4.encode`는 바뀐 행 대역의 청크를 안쪽 252×124 이하 타일로 다시 나누고 4 px 격자 사각형을 새로 만든다. 나머지 청크는 바이트 그대로 두며,
+  재디코딩 일치·사각형 커버리지·불투명 사각형·청크 겹침 0을 `check()`로 검증한다. 무수정 encode는 원본과 바이트 동일하다.
+  인코더는 flags 2(알파 면) 청크만 쓴다. 런타임에서 청크 수 변화와 새 청크가 정상 표시되는지는 아직 확인하지 않았다.
 
 ## ExeFS 고정 슬롯 문자열
 

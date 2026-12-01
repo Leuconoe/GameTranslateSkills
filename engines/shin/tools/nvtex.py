@@ -12,7 +12,8 @@ import sys
 
 import numpy as np
 
-FMT = {37: ('rgba8', 1, 4), 77: ('bc7', 4, 16)}  # name, block dim, bytes per block
+FMT = {37: ('rgba8', 1, 4), 77: ('bc7', 4, 16),  # name, block dim, bytes per block
+       66: ('bc1', 4, 8), 67: ('bc1', 4, 8), 68: ('bc2', 4, 16), 69: ('bc3', 4, 16)}  # BCn: decode only
 
 
 def _gob_order(wb, hb, bpb, bh):
@@ -66,7 +67,14 @@ def to_rgba(t):
         return bl.reshape(hd['h'], hd['w'], 4).copy()
     import texture2ddecoder
     hb, wb = bl.shape[:2]
-    raw = texture2ddecoder.decode_bc7(bl.tobytes(), wb * 4, hb * 4)  # BGRA
+    if name == 'bc2':  # texture2ddecoder has no BC2: BC1 colour half + explicit 4-bit alpha half
+        raw = texture2ddecoder.decode_bc1(bl[..., 8:].tobytes(), wb * 4, hb * 4)
+        a4 = np.unpackbits(bl[..., :8], axis=-1, bitorder='little').reshape(hb, wb, 16, 4)
+        alpha = (a4 * (1 << np.arange(4))).sum(-1).astype(np.uint8) * 17  # (hb, wb, 16) row-major 4x4
+        a = np.frombuffer(raw, np.uint8).reshape(hb * 4, wb * 4, 4)[..., [2, 1, 0, 3]].copy()
+        a[..., 3] = alpha.reshape(hb, wb, 4, 4).transpose(0, 2, 1, 3).reshape(hb * 4, wb * 4)
+        return a[:hd['h'], :hd['w']].copy()
+    raw = getattr(texture2ddecoder, 'decode_' + name)(bl.tobytes(), wb * 4, hb * 4)  # BGRA
     a = np.frombuffer(raw, np.uint8).reshape(hb * 4, wb * 4, 4)[..., [2, 1, 0, 3]]
     return a[:hd['h'], :hd['w']].copy()
 
@@ -84,6 +92,7 @@ def put_rgba(t, rgba, orig=None):
         flat = np.frombuffer(out, np.uint8).copy()
         flat[idx] = new
         return bytes(flat.tobytes())
+    assert name == 'bc7', f'encode not supported for {name}'
     import etcpak
     if orig is None:
         orig = to_rgba(t)
@@ -97,12 +106,57 @@ def put_rgba(t, rgba, orig=None):
     full[:rgba.shape[0], :rgba.shape[1]] = rgba
     ys, xs = np.nonzero(ch)
     tiles = full.reshape(hb, 4, wb, 4, 4).transpose(0, 2, 1, 3, 4)[ys, xs]  # (n, 4, 4, 4) RGBA
-    # etcpak expects BGRA rows; encode the changed blocks as one n*4 x 4 strip
-    strip = np.ascontiguousarray(tiles[..., [2, 1, 0, 3]].reshape(-1, 4, 4))  # (n*4 rows, 4 px, 4)
+    # etcpak 0.9.x takes RGBA rows (older docs said BGRA; test_nvtex checks the channel order);
+    # encode the changed blocks as one 4 px wide, n*4 rows tall strip
+    strip = np.ascontiguousarray(tiles.reshape(-1, 4, 4))  # (n*4 rows, 4 px, 4)
     enc = np.frombuffer(etcpak.compress_bc7(strip.tobytes(), 4, strip.shape[0]), np.uint8).reshape(-1, 16)
     flat = np.frombuffer(out, np.uint8).copy()
     flat[idx[ys, xs]] = enc
     return bytes(flat.tobytes())
+
+
+def _dds(t):
+    """Uncompressed linear DDS page (32-bit BGRA or 8-bit single channel): (header dict, pixel offset, bytes/px)."""
+    assert t[:4] == b'DDS ', t[:4]
+    h, w = struct.unpack_from('<2I', t, 12)
+    pf_flags, _, bits = struct.unpack_from('<3I', t, 80)
+    assert bits in (32, 8) and not pf_flags & 4, f'DDS pf flags {pf_flags:#x} bits {bits}'
+    return dict(fmt=f'dds{bits}', w=w, h=h, mips=1, off=128), 128, bits // 8
+
+
+def page_header(t):
+    return _dds(t)[0] if t[:4] == b'DDS ' else header(t)
+
+
+def page_rgba(t):
+    """RGBA mip-0 pixels of a '.tex' or uncompressed DDS page."""
+    if t[:4] != b'DDS ':
+        return to_rgba(t)
+    hd, off, bpp = _dds(t)
+    a = np.frombuffer(t, np.uint8, hd['w'] * hd['h'] * bpp, off).reshape(hd['h'], hd['w'], bpp)
+    if bpp == 1:
+        return np.dstack([a, a, a, np.full_like(a, 255)])
+    return a[..., [2, 1, 0, 3]].copy()
+
+
+def page_put(t, rgba, orig=None):
+    """Page bytes with mip-0 replaced ('.tex' via put_rgba; DDS 32-bit BGRA rewritten in place)."""
+    if t[:4] != b'DDS ':
+        return put_rgba(t, rgba, orig)
+    hd, off, bpp = _dds(t)
+    assert bpp == 4, 'only 32-bit DDS pages are writable'
+    px = np.ascontiguousarray(rgba[..., [2, 1, 0, 3]], np.uint8).tobytes()
+    return t[:off] + px + t[off + len(px):]
+
+
+def pool_replace(b, pages):
+    """Pool bytes with page i replaced by pages[i] (None = keep). Sizes must match: offsets/tables never move."""
+    out = bytearray(b)
+    for (o, s), new in zip(pool_pages(b), pages):
+        if new is not None:
+            assert len(new) == s, (len(new), s)
+            out[o:o + s] = new
+    return bytes(out)
 
 
 def pool_pages(b):
@@ -132,17 +186,18 @@ def main():
         from PIL import Image
         b = _load(sys.argv[2])
         for i, (o, s) in enumerate(pool_pages(b)):
-            Image.fromarray(to_rgba(b[o:o + s]), 'RGBA').save(f'{sys.argv[3]}_{i}.png')
+            Image.fromarray(page_rgba(b[o:o + s]), 'RGBA').save(f'{sys.argv[3]}_{i}.png')
     elif cmd == 'test':
         bad = 0
         for f in sys.argv[2:]:
             b = _load(f)
             for i, (o, s) in enumerate(pool_pages(b)):
                 t = b[o:o + s]
-                rgba = to_rgba(t)
-                same = put_rgba(t, rgba, rgba) == t
-                bad += not same
-                print(f'{f}\tpage={i}\t{header(t)["w"]}x{header(t)["h"]}\tfmt={header(t)["fmt"]}\tnoop_identical={same}')
+                rgba = page_rgba(t)
+                same = page_put(t, rgba, rgba) == t if page_header(t)['fmt'] in (37, 77, 'dds32') else None
+                bad += same is False
+                hd = page_header(t)
+                print(f'{f}\tpage={i}\t{hd["w"]}x{hd["h"]}\tfmt={hd["fmt"]}\tnoop_identical={same}')
         sys.exit(1 if bad else 0)
 
 

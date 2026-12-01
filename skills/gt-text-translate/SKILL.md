@@ -148,7 +148,7 @@ description: "Text branch translation after text analysis: batch-translate extra
 | 이용등급 | 보류 방식 |
 |---|---|
 | 전체~15세 상당 (CERO A/B/C, ESRB E/E10+/T, PEGI 3/7/12/16, GRAC 전체·12세·15세) | 일반 판매용 표현으로 본다. 원칙적으로 **보류하지 않고 모두 번역**한다. 연애·농담·암시·폭력도 그대로 번역한다. 등급에 맞지 않게 노골적인 행이 실제로 있을 때만 예외로 보류하고, 행마다 이유를 남긴다. |
-| 성인·미확인 (CERO D/Z, ESRB M/AO, PEGI 18, GRAC 청불, unknown) | RESUME.md 기준을 그대로 적용한다. |
+| 17세 이상·미확인 (CERO D/Z, ESRB M/AO, PEGI 18, GRAC 청불, unknown) | 보류 작업은 이 등급에 집중한다. RESUME.md 기준을 행 단위로 적용하고 2회 재검토를 거친다. |
 
 등급이 낮을수록 보류는 예외여야 한다. 보류가 생기면 아래 "보류 후 2회 재검토"를 거친다. **보류 행 때문에 작업을 멈추거나 사용자 답을 기다리지 않는다.**
 나머지 행을 끝내고 상태값을 바꾼 뒤 다음 단계·다음 게임으로 진행한다.

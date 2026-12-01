@@ -54,6 +54,8 @@
                                  review clears the row for injection); ONE atomic write + merge_log UNFLAG; refuses
                                  unknown/duplicate ids, empty reason, or a flag the row lacks
   import-held                    30_translation/text/HELD_FOR_USER.tsv (id, text): text != source -> translation
+  held-release                   distribution copies translation_manifest[_merged].release.tsv: every HELD_FOR_USER.tsv
+                                 id back to source (status new, notes held_release_source); feed them to verify --rows
   resume-md [--force]            write a <=40-line 30_translation/RESUME.md skeleton
   inject / verify / roundtrip --adapter A --out NEWDIR [--merged]   overlay write; verify/roundtrip read every row
                                  back by key (--merged: use translation_manifest_merged.tsv = canonical + supplement)
@@ -358,6 +360,8 @@ def collect(p, rows, maxw=0, tok=None):
         elif n in h:
             errs.append(f'{where}: n {n} is held')
         elif r['status'] != 'new':
+            if ('' if g[1] == '<KEEP>' else fix_br(r['ja'], g[1])) == r['target_ko']:
+                continue  # part line already merged with this exact value (e.g. after import-held): no-op
             errs.append(f'{where}: n {n} status {r["status"]}')
         else:
             ko = g[1] if g[1] == '<KEEP>' else fix_br(r['ja'], g[1])
@@ -688,6 +692,30 @@ def cmd_supp_merge(p, rows, a):
     sha = hashlib.sha256(out.read_bytes()).hexdigest()
     log(p, f'SUPP\t{len(supp)} rows\tpart={src["part"]}\ttm={src["tm"]}\tuntouched={src["untouched"]}\tQA_OK\t{sha}')
     print(f'supp-merge main {len(rows)} + supp {len(supp)} {dict(src)} -> {out} | sha256 {sha}')
+
+
+def cmd_held_release(p, rows, a):
+    """distribution copies with every HELD_FOR_USER.tsv id reverted to source: translation_manifest.release.tsv and
+    (when present) translation_manifest_merged.release.tsv. The canonical/merged manifests stay the user's full set."""
+    ids = {l.split('\t')[0] for l in p.hfu.read_text(encoding='utf-8-sig').split('\n')[1:] if l.strip()} \
+        if p.hfu.exists() else set()
+    for src in (p.man, p.man.with_name('translation_manifest_merged.tsv')):
+        if not src.exists():
+            continue
+        sp = Prj(p.root)
+        sp.man = src
+        hdr, rs, bom = load(sp)
+        hit = [r for r in rs if r['id'] in ids]
+        if len(hit) != len(ids):
+            sys.exit(f'refuse held-release: {src.name} has {len(hit)}/{len(ids)} held ids')
+        for r in hit:
+            notes = [x for x in r['notes'].split(';') if x != 'held_user']
+            r['target_ko'], r['status'], r['notes'] = '', 'new', ';'.join(notes + ['held_release_source'])
+        out = src.with_name(src.stem + '.release.tsv')
+        w_atomic(out, '\t'.join(hdr) + '\n' + ''.join('\t'.join(r.get(h, '') for h in hdr) + '\n' for r in rs), bom)
+        sha = hashlib.sha256(out.read_bytes()).hexdigest()
+        log(p, f'HELD-RELEASE\t{len(hit)} rows reverted\t{out.name}\t{sha}')
+        print(f'held-release {out.name}: {len(hit)} held rows -> source | rows {len(rs)} | sha256 {sha}')
 
 
 def cmd_import_held(p, rows, a):
@@ -1516,7 +1544,7 @@ def main():
         res, errs, pend, h = cmd_check(p, rows, a)
         return 1 if errs else 0
     fn = {'export': cmd_export, 'next': cmd_next, 'dupfill': cmd_dupfill, 'merge': cmd_merge,
-          'import-held': cmd_import_held, 'resume-md': cmd_resume_md, 'seg-export': cmd_seg_export,
+          'import-held': cmd_import_held, 'held-release': cmd_held_release, 'resume-md': cmd_resume_md, 'seg-export': cmd_seg_export,
           'seg-build': cmd_seg_build, 'tpl': cmd_tpl, 'supp-merge': cmd_supp_merge, 'check-all': cmd_check_all,
           'review-apply': cmd_review_apply, 'unflag': cmd_unflag, 'suspect': cmd_suspect,
           'preview': cmd_preview}.get(a.cmd)

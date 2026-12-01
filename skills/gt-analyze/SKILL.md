@@ -51,6 +51,18 @@ description: "Overall analysis entry stage for game localization: extract game f
    기록 (컬럼: `path │ size │ sha256 │ 비고`). 원본은 이후 절대 수정·이동하지 않는다.
 2. **추출**: 플랫폼 어댑터의 추출 절차 수행 → `10_extract/` (커밋 제외 대상).
    명령줄 도구 우선, GUI 도구는 어댑터가 지정한 경우만.
+2a. **원본 부팅 검증 (번역 전 게이트)**: 번역을 시작하기 전에 패치하지 않은 원본이 에뮬레이터에서
+   실행되는지 확인한다. 이 게이트는 번역 완료 전 에뮬레이터 실행 금지 규칙의 예외다.
+   - Eden으로 원본(업데이트가 있으면 함께)을 부팅한다. 타이틀 화면이나 첫 조작 화면까지 가면 PASS다.
+   - Eden이 실패하면 Ryubing으로 한 번 더 시도한다. 에뮬레이터 호환성 문제와 원본 문제를 구분하기 위해서다.
+   - 둘 다 실패하면 원인을 기록한다. 예: 비표준 압축 NSO, 손상·재패킹 덤프, 키·펌웨어 부족, HLE 미지원 서비스.
+     그다음 `project_status=blocked`로 두고 번역에 들어가지 않는다. 사용자에게 정상 덤프나 다른 판을 요청하고,
+     상태 폴더 규칙에 따라 `_hold`로 옮긴다.
+   - 세션마다 소유 프로필·데이터 루트를 따로 만든다. 에뮬레이터 빌드, 펌웨어, 입력 원본, 로그·캡처 경로,
+     종료 코드를 `50_test/BASE_BOOT_CHECK.md`에 남긴다. 다른 세션은 건드리지 않고, 자기 프로세스만 끄고
+     PID가 사라졌는지 확인한다.
+   - 게이트가 PASS여야 텍스트·이미지 분석 결과를 번역 단계로 넘긴다. 에뮬레이터 도구 자체를 쓸 수 없을 때만
+     `base_boot=unverified`로 기록하고 진행하며, 이 사실을 사용자에게 알린다.
 3. **엔진 식별**: 추출물의 파일 시그니처·폴더 패턴으로 엔진 판별
    (Unity, VN엔진 계열, LucaSystem 등) → 해당 `$GT_HOME/engines/<engine>/ENGINE.md` 로드.
    식별 근거를 `ANALYSIS.md`에 기록. 폴더명·제품명 라벨(예: "Ported RenPy")은 근거가 아니다. 추출물의
@@ -78,6 +90,7 @@ description: "Overall analysis entry stage for game localization: extract game f
 | `00_source/SOURCE_INVENTORY.tsv` | 원본 파일 목록·크기·해시 |
 | `10_extract/` | 추출물 (재현 가능해야 함 — 추출 명령을 ANALYSIS.md에 기록) |
 | `30_translation/ANALYSIS.md` | 엔진·포맷·언어슬롯·번역 대상 목록·추출 명령 |
+| `50_test/BASE_BOOT_CHECK.md` | 원본 부팅 검증: 에뮬레이터·빌드·펌웨어·입력·로그·캡처·판정(PASS/blocked/unverified) |
 
 ## 완료 기준
 
@@ -86,6 +99,8 @@ description: "Overall analysis entry stage for game localization: extract game f
 끝난 경우 수행하지 않은 추출/번역/QA를 완료로 표시하지 않는다.
 
 - [ ] 대상 판의 출시일(또는 `unknown`과 시도한 출처)이 `PROJECT.md`에 기록됨
+- [ ] 패치하지 않은 원본이 Eden(실패 시 Ryubing)에서 부팅되는 것이 `50_test/BASE_BOOT_CHECK.md`로 확인됨.
+  두 에뮬레이터 모두 실패하면 `blocked`로 두고 번역하지 않음
 - [ ] 엔진과 텍스트 포맷이 식별되고 근거가 기록됨
 - [ ] 대상 언어 슬롯이 결정됨
 - [ ] 텍스트/이미지/폰트 대상 목록이 빠짐없이 작성됨 (전수 조사 — 샘플링 금지).

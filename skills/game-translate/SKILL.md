@@ -106,7 +106,7 @@ managed root의 미등록 파일이나 hash drift가 있으면 해당 단계는 
 | 순서 | 단계 | 스킬 | 완료 상태 |
 |---:|---|---|---|
 | 0 | 기존 번역 이력·공식 언어·지역판 조사 및 작업 범위 결정 | `gt-analyze` / 공통 preflight | 조사 근거·분기 기록 |
-| 1 | 공통 파일·엔진·언어 슬롯 분석 | `gt-analyze` | `project_status=analyzed` |
+| 1 | 공통 파일·엔진·언어 슬롯 분석 + 원본 부팅 검증(Eden, 실패 시 Ryubing; 둘 다 실패하면 `blocked`로 두고 번역하지 않음) | `gt-analyze` | `project_status=analyzed`, `50_test/BASE_BOOT_CHECK.md` |
 | 2 | 텍스트 대상·왕복 계약 분석 | `gt-text-analyze` | text `analyzed` |
 | 3 | 텍스트 번역·용어집 누적 | `gt-text-translate` | text `translated` |
 | 4 | 텍스트·폰트 기술 QA·후보 생성 | `gt-text-qa` | text `qa_ready`, `font_status=verified` |

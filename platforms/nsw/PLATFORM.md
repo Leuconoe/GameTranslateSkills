@@ -17,6 +17,7 @@
 |---|---|---|
 | nstool | `$GT_TOOLS/nstool-<버전>/nstool.exe` | NSP/XCI/NCA 언팩·검증의 표준 CLI. 재현 가능한 추출은 반드시 이 도구로 수행 |
 | 시스템 키 | `$GT_TOOLS/system/prod.keys` | nstool 복호화 키. 모든 nstool 명령에 `-k`로 명시 (extract.md 키 파일 규약) |
+| LibHac NCA 추출기 | `$GT_TOOLS/libhac-<버전>/bin/nca-romfs-extract.exe` | nstool이 `SparseStorage: Not currently supported`로 못 여는 **sparse base Program NCA + 업데이트(BKTR)** RomFS 전용. 공식 nuget LibHac 위의 최소 CLI(`list`/`fstree`/`extract`, `--keys`·`--base`·`--patch`·`--tik`; IVFC 해시 검증 읽기). `fstree` 출력은 `npm run nsw:romfs-verify -- --listing`에 그대로 쓴다. sparse base는 단독으로 열리지 않으므로 패치 RomFS = 런타임 RomFS이며, LayeredFS 패치는 그 업데이트 버전을 요구한다(RELEASE_NOTES에 명시). 설치 해시는 그 폴더 README |
 | NxFileViewer | `$GT_TOOLS/NxFileViewer/` | 패키지 검사 보조 유틸리티. GUI 추출을 재현 가능한 빌드 단계로 사용하지 않음 |
 | Eden-MCP | MCP backend | 기본 반복 smoke. Ryubing-MCP와 공유하는 타이틀당 단일 세션 원장을 재사용 |
 | 공식 배포 릴리즈 에뮬레이터 | 공식 release artifact의 외부 경로 | 최종 QA 전용. `runtime-emulators.json` allowlist에서 받아 MCP 없이 직접 실행 |
@@ -61,7 +62,7 @@ Eden 또는 Ryubing을 포터블/격리 프로파일로 실행할 때는 에뮬�
 
 ```text
 <titles 루트>/<게임 릴리스 폴더>/_release/   릴리스 폴더(프로젝트 밖, `_work/` 옆). 프로젝트 경계 밖의 유일한 쓰기 허용 위치
-  <한국어 제목> - <베이스 Title ID>.zip  단일 정식 ZIP (ZIP root = atmosphere/contents/<베이스 Title ID>/romfs/<패치파일>)
+  <한국어 제목> - <베이스 Title ID> - <패치 버전>.zip  단일 정식 ZIP (ZIP root = atmosphere/contents/<베이스 Title ID>/romfs/<패치파일>)
   RELEASE_NOTES.md / INSTALL.md / SHA256SUMS.txt / RELEASE_PACKAGE.json (archive_path = `_release/<파일명>`)
   screenshots/            50_test 증거에서 복사한 대표 캡처 NN_<what>.png
   superseded/             교체된 이전 ZIP(이전 이름 유지)
@@ -93,7 +94,9 @@ Eden 또는 Ryubing을 포터블/격리 프로파일로 실행할 때는 에뮬�
     BUILD_MANIFEST.tsv
     staging/               깨끗한 원본 기반 빌드 작업장
     layeredfs/<TITLE_ID>/romfs/
-    layeredfs/<TITLE_ID>/exefs/main (선택적)
+    layeredfs/<TITLE_ID>/exefs/main (선택적; 실행 파일 문자열은 공용 `platforms/nsw/tools/nso_strings.py`로
+                           extract → 번역 → apply → verify. 코드 참조 행은 원래 칸에 맞춰야 하고, 포인터 전용 행은
+                           donor/여유 공간으로 재배치된다. 결과는 build id가 같은 비압축 NSO)
     layeredfs/<TITLE_ID>/exefs/<BUILD_ID>.ips (선택적; 코드 몇 바이트만 바꾸는 패치. 예: 소프트웨어 키보드로
                            입력한 한글 이름을 게임 검증 함수가 거부할 때 거부 분기를 nop 처리. 공용
                            `platforms/nsw/tools/nso_ips.py build <main> --patch ADDR:ORIG:NEW`가 원본 바이트 guard를

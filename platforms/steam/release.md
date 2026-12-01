@@ -6,7 +6,7 @@
 |---|---|
 | 입력 overlay | `40_build/overlay/` |
 | 재배포 원장 | `40_build/PATCH_MANIFEST.tsv` |
-| 출력 | `<설치 루트>/_release/<한국어 제목> - <project-id>.zip` |
+| 출력 | `<설치 루트>/_release/<한국어 제목> - <project-id> - <패치 버전>.zip` |
 | ZIP patch root | `patch/` |
 | ZIP metadata | 루트 `PATCH_MANIFEST.tsv` |
 | version/hash 원장 | `_release/RELEASE_PACKAGE.json`, `SHA256SUMS.txt` (교체된 ZIP은 `_release/superseded/`) |

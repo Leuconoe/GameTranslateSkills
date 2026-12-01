@@ -50,7 +50,7 @@ project-specific allowlist가 추가되기 전까지 `BLOCKED`다.
 ```text
 <게임 설치 폴더>/
   <게임>.exe                       설치 원본(수정 금지)
-  _release/                       릴리스 폴더(`_work/` 옆): <한국어 제목> - <project-id>.zip, RELEASE_NOTES.md,
+  _release/                       릴리스 폴더(`_work/` 옆): <한국어 제목> - <project-id> - <패치 버전>.zip, RELEASE_NOTES.md,
                                   SHA256SUMS.txt, RELEASE_PACKAGE.json, screenshots/NN_<what>.png, superseded/
   _work/<steam-APP_ID|pc-slug>/
     PROJECT.md
@@ -102,7 +102,7 @@ project-specific allowlist가 추가되기 전까지 `BLOCKED`다.
 ## 6. 배포 패키징 규격
 
 - 상세 계약: [release.md](release.md)
-- canonical 파일: `<설치 루트>/_release/<한국어 제목> - <project-id>.zip` (한국어 제목은 `PROJECT.md`의 `- Korean title:` 또는 `--korean-title`; 없으면 fail closed, 예전 `<project-id>.zip`은 `--legacy-name`일 때만)
+- canonical 파일: `<설치 루트>/_release/<한국어 제목> - <project-id> - <패치 버전>.zip` (한국어 제목은 `PROJECT.md`의 `- Korean title:` 또는 `--korean-title`; 없으면 fail closed, 예전 `<project-id>.zip`은 `--legacy-name`일 때만)
 - ZIP root: `patch/`; 루트에 검증된 `PATCH_MANIFEST.tsv`도 포함한다.
 - 설치 파일 전체, 원본 game assembly/assets/archive, 실행 파일, installer, 비승인 폰트·서드파티
   binary는 포함하지 않는다.

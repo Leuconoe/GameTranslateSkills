@@ -4,6 +4,7 @@ import path from 'node:path';
 import { flag, option, parseArgs, requiredOption } from './lib/args.mjs';
 import {
   LEGACY_RELEASE_DIRS,
+  discoverAocRomfs,
   fat32ReleaseWarning,
   normalizeTitleId,
   nswReleaseFileName,
@@ -32,22 +33,29 @@ async function main() {
   if (projectRoot && normalizeTitleId(inferredId) !== titleId) {
     throw new Error(`Project folder Title ID ${inferredId} does not match requested ${titleId}`);
   }
-  const naming = { koreanTitle: option(args, 'korean-title') ?? null, legacyName: flag(args, 'legacy-name') };
+  const naming = {
+    koreanTitle: option(args, 'korean-title') ?? null,
+    legacyName: flag(args, 'legacy-name'),
+    patchVersion: option(args, 'patch-version') ?? null,
+  };
   const zipOption = option(args, 'zip');
   let zipPath;
   let gameName;
+  let patchVersion = null;
   let parts = null;
   if (!projectRoot) {
     zipPath = path.resolve(requiredOption(args, 'zip'));
-    // Without a project the title comes from --korean-title or the "<제목> - <TID>.zip" name itself (TID suffix checked).
-    gameName = naming.legacyName ? null : naming.koreanTitle ?? parseNswReleaseFileName(path.basename(zipPath), titleId);
-    if (gameName === null && !naming.legacyName) {
-      throw new Error(`NSW release filename must be "<한국어 제목> - ${titleId}.zip": ${path.basename(zipPath)}`);
+    // Without a project title and version come from the options or the "<제목> - <TID> - <버전>.zip" name itself.
+    const parsed = parseNswReleaseFileName(path.basename(zipPath), titleId);
+    gameName = naming.legacyName ? null : naming.koreanTitle ?? parsed?.gameName ?? null;
+    patchVersion = naming.legacyName ? null : naming.patchVersion ?? parsed?.patchVersion ?? null;
+    if ((gameName === null || patchVersion === null) && !naming.legacyName) {
+      throw new Error(`NSW release filename must be "<한국어 제목> - ${titleId} - <patch version>.zip": ${path.basename(zipPath)}`);
     }
   } else {
     let namingError = null;
     try {
-      ({ gameName } = await resolveNswReleaseNaming(projectRoot, naming));
+      ({ gameName, patchVersion } = await resolveNswReleaseNaming(projectRoot, naming));
     } catch (error) {
       namingError = error;
     }
@@ -55,14 +63,17 @@ async function main() {
       if (namingError) throw namingError;
       zipPath = path.resolve(zipOption);
     } else {
-      // Canonical <title root>/_release first; the legacy in-project folders (60_release, 40_build/releases, with the
-      // Korean or "<ID>.zip" name) are read with a warning.
+      // Canonical <title root>/_release/<제목> - <ID> - <버전>.zip first; the pre-2026-11-19 "<제목> - <ID>.zip" there and the
+      // legacy in-project folders (60_release, 40_build/releases, with the Korean or "<ID>.zip" name) are read with a warning.
       const releaseRoot = releaseRootOfProject(projectRoot);
       const legacyNames = [...new Set([...(namingError ? [] : [gameName]), null])];
       const candidates = [
-        ...(namingError ? [] : [{ root: releaseRoot, name: gameName, legacy: false }]),
-        ...LEGACY_RELEASE_DIRS.flatMap((dir) => legacyNames.map((name) => ({ root: path.join(projectRoot, dir), name, legacy: true }))),
-      ].map((candidate) => ({ ...candidate, file: path.join(candidate.root, nswReleaseFileName(candidate.name, titleId)) }));
+        ...(namingError ? [] : [
+          { root: releaseRoot, name: gameName, version: patchVersion, legacy: false },
+          { root: releaseRoot, name: gameName, version: null, legacy: true },
+        ]),
+        ...LEGACY_RELEASE_DIRS.flatMap((dir) => legacyNames.map((name) => ({ root: path.join(projectRoot, dir), name, version: null, legacy: true }))),
+      ].map((candidate) => ({ ...candidate, file: path.join(candidate.root, nswReleaseFileName(candidate.name, titleId, candidate.version)) }));
       const found = candidates.find((candidate) => fs.existsSync(candidate.file));
       // No single ZIP but RELEASE_PACKAGE.json says split: read _release/split/<zip>.NNN in order as one virtual ZIP.
       const distribution = !found && !namingError ? readDistribution(releaseRoot) : null;
@@ -72,10 +83,11 @@ async function main() {
       } else {
         if (!found) throw namingError ?? new Error(`NSW release ZIP not found: ${candidates[0].file}`);
         if (found.legacy) {
-          process.stderr.write(`WARNING\tlegacy release location ${found.file}; move it to ${releaseRoot} on the next release\n`);
+          process.stderr.write(`WARNING\tlegacy release ${found.file}; the next release must be ${candidates[0]?.file ?? releaseRoot}\n`);
         }
         zipPath = found.file;
         gameName = found.name;
+        patchVersion = found.version;
       }
     }
   }
@@ -85,7 +97,9 @@ async function main() {
   const exefsRoot = option(args, 'exefs-root') ?? (projectRoot
     ? path.join(projectRoot, '40_build', 'layeredfs', titleId, 'exefs')
     : null);
-  const receipt = await validateNswRelease({ titleId, zipPath, romfsRoot, exefsRoot, gameName, parts });
+  // DLC overlays (40_build/layeredfs/<DLC TID>/romfs) are part of the release when staged; --no-aoc ignores them.
+  const aocRomfs = projectRoot && !flag(args, 'no-aoc') ? await discoverAocRomfs(projectRoot, titleId) : [];
+  const receipt = await validateNswRelease({ titleId, zipPath, romfsRoot, exefsRoot, aocRomfs, gameName, patchVersion, parts });
   const fat32Warning = await fat32ReleaseWarning(receipt.entries, receipt.zipPath);
   if (fat32Warning) process.stderr.write(`WARNING\t${fat32Warning}\n`);
   const splitNote = parts ? `\tsplit=${parts.length}` : '';

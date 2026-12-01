@@ -9,7 +9,7 @@ import { inspectProjectRoot } from './lib/project-identity.mjs';
 import { validateProjectBoundary } from './lib/project-boundary.mjs';
 import { validateArtifactLayout } from './lib/project-artifacts.mjs';
 import { steamReleaseFileName, validateSteamRelease } from './lib/steam-release-zip.mjs';
-import { RELEASE_DIR, releaseRootOfProject, resolveNswReleaseNaming } from './lib/nsw-release-zip.mjs';
+import { RELEASE_DIR, releaseRootOfProject, resolveNswReleaseNaming, resolvePatchVersion } from './lib/nsw-release-zip.mjs';
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -132,10 +132,12 @@ async function main() {
   for (const issue of artifacts.issues) issues.push(`artifact ${issue.path}: ${issue.problem}`);
 
   let koreanTitle = null;
+  let patchVersion = null;
   try {
-    ({ gameName: koreanTitle } = await resolveNswReleaseNaming(projectRoot, { labelFolder: false }));
+    ({ gameName: koreanTitle } = await resolveNswReleaseNaming(projectRoot, { labelFolder: false, requireVersion: false }));
+    patchVersion = await resolvePatchVersion(projectRoot);  // null before the first release notes exist
   } catch (error) { issues.push(`release naming: ${error.message}`); }
-  const zipPath = path.join(releaseRootOfProject(projectRoot), steamReleaseFileName(koreanTitle, identity.projectId));
+  const zipPath = path.join(releaseRootOfProject(projectRoot), steamReleaseFileName(koreanTitle, identity.projectId, patchVersion));
   if (koreanTitle && await isType(zipPath, 'file')) {
     try {
       await validateSteamRelease({
@@ -144,6 +146,7 @@ async function main() {
         overlayRoot: path.join(projectRoot, '40_build', 'overlay'),
         manifestPath: path.join(projectRoot, '40_build', 'PATCH_MANIFEST.tsv'),
         koreanTitle,
+        patchVersion,
       });
     } catch (error) { issues.push(`release package: ${error.message}`); }
   }

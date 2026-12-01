@@ -607,7 +607,7 @@ test('NSW build and patch requests route to the dedicated canonical build skill'
   }
   assert.match(orchestrator, /전담 `gt-nsw-build`/);
   assert.match(releaseSkill, /`gt-nsw-build`에 위임/);
-  assert.match(buildSkill, /<타이틀 루트>\/_release\/<한국어 제목> - <BASE_TITLE_ID>\.zip/);
+  assert.match(buildSkill, /<타이틀 루트>\/_release\/<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip/);
   assert.match(releaseSkill, /_release\/screenshots\//);
   assert.match(buildSkill, /atmosphere\/contents\/<BASE_TITLE_ID>\/romfs\/<패치파일>/);
   assert.match(buildSkill, /release:validate:nsw/);
@@ -632,14 +632,19 @@ test('NSW build and patch packaging creates only the canonical Korean-title/Titl
 
   // PROJECT.md fallback; Windows-invalid characters and the bracketed Title ID are removed.
   await fs.writeFile(path.join(projectRoot, 'PROJECT.md'), `# Sample\n\n- Korean title: \`샘플: 게임? [${titleId}]\`\n`);
-  const releaseName = `샘플 게임 - ${titleId}.zip`;
+  // The patch version is required too (2026-11-19 "<제목> - <TID> - <버전>.zip"): --patch-version or RELEASE_NOTES.md.
+  assert.match(runNodeFailureOutput('create-nsw-release.mjs', ['--project-root', projectRoot]), /Patch version is unknown/);
+  await fs.mkdir(releaseRoot, { recursive: true });
+  await fs.writeFile(path.join(releaseRoot, 'RELEASE_NOTES.md'), '# 샘플 게임 한국어 패치\n\n3. 패치 버전 - v0.0.1\n');
+  const releaseName = `샘플 게임 - ${titleId} - v0.0.1.zip`;
   const zipPath = path.join(releaseRoot, releaseName);
-  assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot]), /PASS\t.*샘플 게임 - 0123456789ABCDEF\.zip\t.*reused=false/);
+  assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot]), /PASS\t.*샘플 게임 - 0123456789ABCDEF - v0\.0\.1\.zip\t.*reused=false/);
   assert.equal((await fs.stat(zipPath)).isFile(), true);
   assert.match(runNode('validate-nsw-release.mjs', ['--project-root', projectRoot]), /PASS/);
   const receipt = JSON.parse(await fs.readFile(path.join(releaseRoot, 'RELEASE_PACKAGE.json'), 'utf8'));
   assert.equal(receipt.release_filename, 'korean-title');
   assert.equal(receipt.korean_title, '샘플 게임');
+  assert.equal(receipt.patch_version, 'v0.0.1');
   assert.equal(receipt.archive_path, `_release/${releaseName}`);
   assert.equal(receipt.project_root, `_work/${titleId}`);
   assert.equal((await fs.stat(path.join(releaseRoot, 'screenshots'))).isDirectory(), true);
@@ -664,7 +669,7 @@ test('NSW build and patch packaging creates only the canonical Korean-title/Titl
 
   // The empty Korean label folder beside _work/ wins over PROJECT.md; identical bytes are renamed, not duplicated.
   await fs.mkdir(path.join(titleRoot, '쿠키~런, 2'));
-  const labelName = `쿠키~런, 2 - ${titleId}.zip`;
+  const labelName = `쿠키~런, 2 - ${titleId} - v0.0.1.zip`;
   assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot]), /reused=true/);
   assert.deepEqual(await zips(), [labelName]);
   assert.match(runNode('validate-nsw-release.mjs', ['--project-root', projectRoot]), /PASS/);
@@ -686,8 +691,13 @@ test('NSW build and patch packaging creates only the canonical Korean-title/Titl
     '--title-id', 'FEDCBA9876543210',
     '--zip', path.join(releaseRoot, labelName),
     '--romfs-root', romfsRoot,
-  ]), /filename must be "<한국어 제목> - FEDCBA9876543210\.zip"/);
+  ]), /filename must be "<한국어 제목> - FEDCBA9876543210 - <patch version>\.zip"/);
   await fs.rm(path.dirname(wrongPath), { recursive: true });
+
+  // A new patch version renames identical bytes (the older version's ZIP never stays beside it).
+  assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot, '--patch-version', 'v0.0.2']), /- v0\.0\.2\.zip\t.*reused=true/);
+  assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot]), /- v0\.0\.1\.zip\t.*reused=true/);
+  assert.deepEqual(await zips(), [labelName]);
 
   // Legacy projects: _work/<ID>/40_build/releases/<ID>.zip is still read, with a warning, when _release has no ZIP.
   const legacyRoot = path.join(projectRoot, '40_build', 'releases');
@@ -740,8 +750,11 @@ test('Steam adapter scaffolds, validates, and creates a deterministic manifest-g
     '',
   ].join('\n');
   await fs.writeFile(path.join(projectRoot, '40_build', 'PATCH_MANIFEST.tsv'), patchManifest);
+  assert.match(runNodeFailureOutput('create-steam-release.mjs', ['--project-root', projectRoot]), /Patch version is unknown/);
+  await fs.mkdir(path.join(installRoot, '_release'), { recursive: true });
+  await fs.writeFile(path.join(installRoot, '_release', 'RELEASE_NOTES.md'), '3. 패치 버전 - v0.0.1\n');
   const packageOutput = runNode('create-steam-release.mjs', ['--project-root', projectRoot]);
-  assert.match(packageOutput, /PASS\t.*Fixture Game[\\/]_release[\\/]픽스처 게임 - steam-123456\.zip/);
+  assert.match(packageOutput, /PASS\t.*Fixture Game[\\/]_release[\\/]픽스처 게임 - steam-123456 - v0\.0\.1\.zip/);
   assert.match(runNode('validate-steam-release.mjs', ['--project-root', projectRoot]), /PASS/);
   const packageReceipt = JSON.parse(await fs.readFile(path.join(installRoot, '_release', 'RELEASE_PACKAGE.json'), 'utf8'));
   assert.equal(packageReceipt.archive_root, 'patch/');

@@ -26,9 +26,9 @@ test('NSW split release: tiny parts round-trip, parts-only validation passes, a 
     await fs.mkdir(path.join(romfs, 'sub'), { recursive: true });
     await fs.writeFile(path.join(romfs, 'a.txt'), 'Korean patch '.repeat(50));
     await fs.writeFile(path.join(romfs, 'sub', 'b.bin'), Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 31) & 255)));
-    const args = ['--project-root', projectRoot, '--korean-title', '분할 샘플'];
+    const args = ['--project-root', projectRoot, '--korean-title', '분할 샘플', '--patch-version', 'v0.0.1'];
     const releaseRoot = path.join(titleRoot, '_release');
-    const zipName = `분할 샘플 - ${titleId}.zip`;
+    const zipName = `분할 샘플 - ${titleId} - v0.0.1.zip`;
 
     const created = run('create-nsw-release.mjs', [...args, '--split', '--part-size', '256']);
     assert.ok(created.ok, created.out);

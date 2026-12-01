@@ -69,6 +69,14 @@ $w  = '<프로젝트>\10_extract'
 - nstool은 PowerShell에서 실행한다. Git Bash(MSYS)는 `-x /1` 같은 가상 경로를 `C:\Program Files\Git\1`로 바꿔 버리고,
   nstool은 WARNING만 내고 종료 코드 0으로 아무것도 추출하지 않는다. Git Bash를 써야 하면 `MSYS_NO_PATHCONV=1`을 붙이고,
   어느 쪽이든 출력 파일 수·크기로 빈 추출이 아닌지 확인한다.
+- NSP의 엔트리 하나만 꺼낼 때 nstool 1.9.2 `-x /<entry> <out>`는 출력 경로에 대괄호(`[<TID>][JP]`)가 있으면 아무것도 쓰지 않거나
+  Access denied로 실패한다. 공용 `platforms/nsw/tools/pfs0_carve.py <nsp> <outdir> <이름 일부>`로 NCA를 그대로 잘라 낸 뒤
+  `nstool -k … --part0|--part1 <dir> <잘라 낸 .nca>`를 쓴다(이쪽은 대괄호 경로에서도 동작, 2026-11-30 Collar x Malice·Piofiore).
+- nstool 1.9.2 `--part1`이 베이스 Program NCA에서 `Hash layer 4 failed hash verification`으로 RomFS를 못 읽어도 패키지 손상으로
+  단정하지 않는다. `$GT_TOOLS/libhac-0.19.0/bin/nca-romfs-extract.exe extract --keys … --base <nca> --tik <tik> --out <dir>`
+  (IVFC ErrorOnInvalid 검증)로 다시 추출한다(2026-11-30 낙원추방, 247 files 정상).
+- NCA `Key Generation: 23`(SDK 22.x 업데이트 등)은 master_key_16/titlekek_16이 필요하다. prod.keys가 `_15`에서 끝나면
+  nstool `Could not decrypt title key`, LibHac `MissingKeyException titlekek_16`가 나며 우회 수단이 없다 → `blocked`(새 키 필요).
 - Git Bash의 `/e/...` 경로를 Windows용 Python·Node·exe 인자로 넘기면 `E:\e\...`로 해석돼 엉뚱한 곳에 폴더가 생긴다.
   스크립트 인자에는 `E:/...` 또는 `E:\...` 형식을 쓴다. 이미 생겼다면 그 명령이 만든 빈 폴더만 지우고 산출물은 타이틀 안으로 옮긴다.
 - 중단된 추출은 NCA 끝부분(수십~수백 MB)이 비거나 다른 채로 남을 수 있다. RomFS를 풀기 전에 추출한 NCA의 크기·해시를

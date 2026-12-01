@@ -100,19 +100,43 @@ export function sanitizeReleaseGameName(value) {
     .replace(/[. ]+$/, '');
 }
 
-export function nswReleaseFileName(gameName, titleId) {
+// Patch version = gt-release §3 item 3 ("3. 패치 버전 - v0.0.1"); a bare "0.0.1" gets the "v".
+const PATCH_VERSION = /^v\d+(?:\.\d+){0,3}$/;
+export function normalizePatchVersion(value) {
+  const version = String(value ?? '').trim().replace(/^(?=\d)/, 'v');
+  if (!PATCH_VERSION.test(version)) throw new Error(`Patch version must look like v0.0.1: ${JSON.stringify(value)}`);
+  return version;
+}
+
+// "<한국어 제목> - <ID> - <patch version>.zip" (user rule 2026-11-19). patchVersion null → the pre-2026-11-19
+// "<한국어 제목> - <ID>.zip", which validators only read as legacy.
+export function nswReleaseFileName(gameName, titleId, patchVersion = null) {
   if (gameName == null) return `${normalizeTitleId(titleId)}.zip`;
   const name = sanitizeReleaseGameName(gameName);
   if (!name) throw new Error(`NSW release game name is empty after sanitizing: ${JSON.stringify(gameName)}`);
-  return `${name} - ${normalizeTitleId(titleId)}.zip`;
+  const version = patchVersion == null ? '' : ` - ${normalizePatchVersion(patchVersion)}`;
+  return `${name} - ${normalizeTitleId(titleId)}${version}.zip`;
 }
 
-// Returns the game-name part of a canonical release filename for this Title ID, or null.
-export function parseNswReleaseFileName(fileName, titleId) {
-  const suffix = ` - ${normalizeTitleId(titleId)}.zip`;
-  if (!fileName.endsWith(suffix)) return null;
-  const name = fileName.slice(0, -suffix.length);
-  return name && sanitizeReleaseGameName(name) === name ? name : null;
+// { gameName, patchVersion } of a titled release filename for this Title ID (patchVersion null when absent), or null.
+export function parseNswReleaseFileName(fileName, titleId, id = normalizeTitleId(titleId)) {
+  const match = fileName.match(new RegExp(`^(.+) - ${id}(?: - (v\\d+(?:\\.\\d+){0,3}))?\\.zip$`));
+  if (!match || sanitizeReleaseGameName(match[1]) !== match[1]) return null;
+  return { gameName: match[1], patchVersion: match[2] ?? null };
+}
+
+// Patch version for the release filename: 1. explicit --patch-version; 2. "패치 버전 - vX.Y.Z" in
+// <title root>/_release/RELEASE_NOTES.md (written by `npm run release:notes`). null when neither exists.
+export async function resolvePatchVersion(projectRoot, { explicit = null } = {}) {
+  if (explicit != null) return normalizePatchVersion(explicit);
+  let text = '';
+  try {
+    text = await fsp.readFile(path.join(releaseRootOfProject(projectRoot), 'RELEASE_NOTES.md'), 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  const field = text.match(/^\s*(?:\d+\.\s*)?패치 버전\s*[-:]\s*(v?\d+(?:\.\d+)*)/m);
+  return field ? normalizePatchVersion(field[1]) : null;
 }
 
 // Korean title for the release filename, first match wins:
@@ -154,17 +178,64 @@ export async function supersedeRelease(source, releaseRoot, name = path.basename
 
 // Naming for one packaging/validation run: { gameName: <Korean title> } → "<한국어 제목> - <ID>.zip" (default, fail closed
 // when no Korean title is known); { gameName: null } → "<ID>.zip" only with the explicit --legacy-name opt-out.
-export async function resolveNswReleaseNaming(projectRoot, { koreanTitle = null, legacyName = false, labelFolder = true } = {}) {
-  if (legacyName) return { gameName: null };
+// The patch version is required too (fail closed) unless requireVersion is false (title-only checks).
+export async function resolveNswReleaseNaming(projectRoot, { koreanTitle = null, legacyName = false, labelFolder = true, patchVersion = null, requireVersion = true } = {}) {
+  if (legacyName) return { gameName: null, patchVersion: null };
   const resolved = await resolveKoreanReleaseTitle(projectRoot, { explicit: koreanTitle, labelFolder });
   if (!resolved) {
     throw new Error('Korean release title is unknown: create the empty Korean label folder beside _work/, add "- Korean title: `<한국어 제목>`" to PROJECT.md, or pass --korean-title "<한국어 제목>"');
   }
-  return { gameName: resolved };
+  if (!requireVersion) return { gameName: resolved, patchVersion: null };
+  const version = await resolvePatchVersion(projectRoot, { explicit: patchVersion });
+  if (!version) {
+    throw new Error('Patch version is unknown: write _release/RELEASE_NOTES.md first (npm run release:notes -- ... --patch-version vX.Y.Z) or pass --patch-version vX.Y.Z');
+  }
+  return { gameName: resolved, patchVersion: version };
 }
 
 // Directly under atmosphere/contents/<TID>/ only these two exist; seeing one again one level down means double nesting.
 const LAYOUT_SEGMENTS = new Set(['romfs', 'exefs']);
+
+// AddOnContent (DLC) of an application: AddOnContentBaseId = ApplicationId + 0x1000, DLC Title ID = that base + 1..0xFFF.
+// Atmosphère fs.mitm (OpenDataStorageByDataId) and Eden/yuzu (PatchManager for ContentRecordType::Data) key a DLC's
+// LayeredFS by the DLC's own Title ID: atmosphere/contents/<DLC TID>/romfs, not the application's folder.
+export function isAocTitleIdOf(baseTitleId, aocTitleId) {
+  const base = BigInt(`0x${normalizeTitleId(baseTitleId)}`);
+  const index = BigInt(`0x${normalizeTitleId(aocTitleId)}`) - (base + 0x1000n);
+  return (base & 0xfffn) === 0n && index >= 1n && index <= 0xfffn;
+}
+
+// Canonical DLC overlays: <project>/40_build/layeredfs/<DLC TID>/romfs for DLC Title IDs of the base. Other Title ID
+// folders are ignored (as before), so a project without DLC staging packages exactly what it did before.
+export async function discoverAocRomfs(projectRoot, titleId) {
+  const id = normalizeTitleId(titleId);
+  const layeredRoot = path.join(projectRoot, '40_build', 'layeredfs');
+  const found = [];
+  for (const entry of await fsp.readdir(layeredRoot, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isDirectory() || !TITLE_ID_PATTERN.test(entry.name) || !isAocTitleIdOf(id, entry.name)) continue;
+    const romfsRoot = path.join(layeredRoot, entry.name, 'romfs');
+    if (fs.existsSync(romfsRoot)) found.push({ titleId: entry.name, romfsRoot });
+  }
+  return found.sort((left, right) => left.titleId.localeCompare(right.titleId, 'en'));
+}
+
+function checkAocRomfs(titleId, aocRomfs) {
+  return aocRomfs.map((aoc) => {
+    const aocId = normalizeTitleId(aoc.titleId);
+    if (!isAocTitleIdOf(titleId, aocId)) throw new Error(`${aocId} is not an AddOnContent Title ID of ${titleId}`);
+    return { titleId: aocId, romfsRoot: aoc.romfsRoot ?? null };
+  });
+}
+
+async function assertNotDoubleNested(romfsRoot) {
+  // A build whose overlay root already held romfs/ would otherwise ship .../romfs/romfs/... (game sees nothing).
+  const nested = (await fsp.readdir(romfsRoot, { withFileTypes: true }).catch(() => []))
+    .find((entry) => entry.isDirectory() && LAYOUT_SEGMENTS.has(entry.name.toLowerCase()));
+  if (nested) {
+    const target = nested.name.toLowerCase() === 'exefs' ? path.join(path.dirname(romfsRoot), 'exefs') : romfsRoot;
+    throw new Error(`Double-nested LayeredFS overlay: ${path.join(romfsRoot, nested.name)}; its contents belong directly in ${target} (the overlay root, not a folder that contains romfs/)`);
+  }
+}
 
 function normalizedArchivePath(value) {
   return value.split(path.sep).join('/');
@@ -364,18 +435,21 @@ export async function inventoryExefs(exefsRoot) {
   return files;
 }
 
-export async function createDeterministicNswZip({ titleId, romfsRoot, exefsRoot = null, outputPath, zip64Threshold = ZIP64_THRESHOLD }) {
+// aocRomfs: optional [{ titleId: <DLC TID>, romfsRoot }] packed as atmosphere/contents/<DLC TID>/romfs/ (RomFS only).
+export async function createDeterministicNswZip({ titleId, romfsRoot, exefsRoot = null, aocRomfs = [], outputPath, zip64Threshold = ZIP64_THRESHOLD }) {
   const id = normalizeTitleId(titleId);
   const contentRoot = `atmosphere/contents/${id}`;
-  // A build whose overlay root already held romfs/ would otherwise ship .../romfs/romfs/... (game sees nothing).
-  const nested = (await fsp.readdir(romfsRoot, { withFileTypes: true }).catch(() => []))
-    .find((entry) => entry.isDirectory() && LAYOUT_SEGMENTS.has(entry.name.toLowerCase()));
-  if (nested) {
-    const target = nested.name.toLowerCase() === 'exefs' ? path.join(path.dirname(romfsRoot), 'exefs') : romfsRoot;
-    throw new Error(`Double-nested LayeredFS overlay: ${path.join(romfsRoot, nested.name)}; its contents belong directly in ${target} (the overlay root, not a folder that contains romfs/)`);
-  }
+  const aocs = checkAocRomfs(id, aocRomfs);
+  await assertNotDoubleNested(romfsRoot);
+  for (const aoc of aocs) await assertNotDoubleNested(aoc.romfsRoot);
   const romfsFiles = await inventoryRomfs(romfsRoot);
   const exefsFiles = exefsRoot ? await inventoryExefs(exefsRoot) : [];
+  const aocFiles = [];
+  for (const aoc of aocs) {
+    for (const file of await inventoryRomfs(aoc.romfsRoot)) {
+      aocFiles.push({ ...file, archivePath: `atmosphere/contents/${aoc.titleId}/romfs/${file.patchPath}` });
+    }
+  }
   return createDeterministicZip({
     files: [...romfsFiles.map((file) => ({
       ...file,
@@ -383,7 +457,7 @@ export async function createDeterministicNswZip({ titleId, romfsRoot, exefsRoot 
     })), ...exefsFiles.map((file) => ({
       ...file,
       archivePath: `${contentRoot}/exefs/${file.patchPath}`,
-    }))],
+    })), ...aocFiles],
     outputPath,
     zip64Threshold,
   });
@@ -689,13 +763,15 @@ export async function inspectDeterministicZip(zipPath) {
 
 // `parts` (split distribution): zipPath is then the virtual name of the joined ZIP (it need not exist) and the parts are
 // read in order as one file; pass parts only after verifySplitDistribution. zipSha256 is the joined hash.
-export async function validateNswRelease({ titleId, zipPath, romfsRoot = null, exefsRoot = null, allowTemporaryName = false, gameName = null, parts = null }) {
+// aocRomfs: [{ titleId: <DLC TID>, romfsRoot }] DLC overlays also allowed (and, with a romfsRoot, compared) in the ZIP.
+export async function validateNswRelease({ titleId, zipPath, romfsRoot = null, exefsRoot = null, aocRomfs = [], allowTemporaryName = false, gameName = null, patchVersion = null, parts = null }) {
   const id = normalizeTitleId(titleId);
   const contentRoot = `atmosphere/contents/${id}`;
+  const aocs = checkAocRomfs(id, aocRomfs).map((aoc) => ({ ...aoc, prefix: `atmosphere/contents/${aoc.titleId}/romfs/` }));
   const resolvedZip = path.resolve(zipPath);
   if (!allowTemporaryName) {
     const fileName = path.basename(resolvedZip);
-    const expectedName = nswReleaseFileName(gameName, id);
+    const expectedName = nswReleaseFileName(gameName, id, patchVersion);
     if (fileName !== expectedName) {
       throw new Error(`NSW release filename must be exactly ${expectedName}: ${fileName}`);
     }
@@ -714,8 +790,13 @@ export async function validateNswRelease({ titleId, zipPath, romfsRoot = null, e
       if (entry.flags !== UTF8_DATA_DESCRIPTOR_FLAGS) throw new Error(`Unexpected ZIP flags for ${entry.archivePath}`);
       const isRomfs = entry.archivePath.startsWith(romfsPrefix);
       const isExefs = entry.archivePath.startsWith(exefsPrefix);
-      if (!isRomfs && !isExefs) throw new Error(`ZIP entry must use ${romfsPrefix} or ${exefsPrefix}: ${entry.archivePath}`);
-      const patchPath = validatePatchRelativePath(entry.archivePath.slice(isRomfs ? romfsPrefix.length : exefsPrefix.length));
+      const aoc = aocs.find((candidate) => entry.archivePath.startsWith(candidate.prefix));
+      if (!isRomfs && !isExefs && !aoc) {
+        const allowed = [romfsPrefix, exefsPrefix, ...aocs.map((candidate) => candidate.prefix)].join(' or ');
+        throw new Error(`ZIP entry must use ${allowed}: ${entry.archivePath}`);
+      }
+      const prefixLength = isRomfs ? romfsPrefix.length : isExefs ? exefsPrefix.length : aoc.prefix.length;
+      const patchPath = validatePatchRelativePath(entry.archivePath.slice(prefixLength));
       if (LAYOUT_SEGMENTS.has(patchPath.split('/')[0].toLowerCase())) {
         throw new Error(`Repeated LayeredFS layout segment (double-nested overlay): ${entry.archivePath}`);
       }
@@ -729,6 +810,11 @@ export async function validateNswRelease({ titleId, zipPath, romfsRoot = null, e
       ...(await inventoryRomfs(romfsRoot)).map((file) => ({ ...file, archivePath: `${romfsPrefix}${file.patchPath}` })),
       ...(exefsRoot ? await inventoryExefs(exefsRoot) : []).map((file) => ({ ...file, archivePath: `${exefsPrefix}${file.patchPath}` })),
     ] : null;
+    if (sourceInventory) {
+      for (const aoc of aocs.filter((candidate) => candidate.romfsRoot)) {
+        for (const file of await inventoryRomfs(aoc.romfsRoot)) sourceInventory.push({ ...file, archivePath: `${aoc.prefix}${file.patchPath}` });
+      }
+    }
     if (sourceInventory && sourceInventory.length !== entries.length) {
       throw new Error(`ZIP/source file count mismatch: ${entries.length} != ${sourceInventory.length}`);
     }

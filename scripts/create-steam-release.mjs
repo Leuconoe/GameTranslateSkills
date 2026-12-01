@@ -21,13 +21,15 @@ async function main() {
   const { projectId } = identity;
   const overlayRoot = path.join(projectRoot, '40_build', 'overlay');
   const manifestPath = path.join(projectRoot, '40_build', 'PATCH_MANIFEST.tsv');
-  // "<한국어 제목> - <project-id>.zip" from PROJECT.md "- Korean title:" or --korean-title (fails closed); --legacy-name keeps "<project-id>.zip".
-  const { gameName: koreanTitle } = await resolveNswReleaseNaming(projectRoot, {
+  // "<한국어 제목> - <project-id> - <patch version>.zip": title from PROJECT.md "- Korean title:" or --korean-title, version from
+  // --patch-version or _release/RELEASE_NOTES.md (both fail closed); --legacy-name keeps "<project-id>.zip".
+  const { gameName: koreanTitle, patchVersion } = await resolveNswReleaseNaming(projectRoot, {
     koreanTitle: option(args, 'korean-title') ?? null,
     legacyName: flag(args, 'legacy-name'),
     labelFolder: false,
+    patchVersion: option(args, 'patch-version') ?? null,
   });
-  const fileName = steamReleaseFileName(koreanTitle, projectId);
+  const fileName = steamReleaseFileName(koreanTitle, projectId, patchVersion);
   const releaseRoot = await ensureReleaseRoot(projectRoot);
   const outputPath = path.join(releaseRoot, fileName);
   const temporaryPath = path.join(releaseRoot, `tmp-package-${projectId}.zip.tmp`);
@@ -52,8 +54,17 @@ async function main() {
       }
       await supersedeRelease(previousPath, releaseRoot, fileName);
     } else await fs.rename(temporaryPath, outputPath);
+    // Older-version / pre-version-rule ZIPs of this title move to superseded/ (never deleted).
+    if (koreanTitle) {
+      const prefix = steamReleaseFileName(koreanTitle, projectId).slice(0, -4);
+      for (const name of await fs.readdir(releaseRoot)) {
+        if (name !== fileName && name.endsWith('.zip') && (name === `${prefix}.zip` || name.startsWith(`${prefix} - v`))) {
+          await supersedeRelease(path.join(releaseRoot, name), releaseRoot);
+        }
+      }
+    }
 
-    const receipt = await validateSteamRelease({ projectId, zipPath: outputPath, overlayRoot, manifestPath, koreanTitle });
+    const receipt = await validateSteamRelease({ projectId, zipPath: outputPath, overlayRoot, manifestPath, koreanTitle, patchVersion });
     const stats = await fs.stat(outputPath);
     const packageManifest = {
       schema_version: 1,
@@ -62,6 +73,7 @@ async function main() {
       project_id: projectId,
       release_filename: koreanTitle ? 'korean-title' : 'legacy-id',
       korean_title: koreanTitle,
+      patch_version: patchVersion,
       project_root: `_work/${projectId}`,
       archive_path: `${RELEASE_DIR}/${fileName}`,
       archive_root: 'patch/',

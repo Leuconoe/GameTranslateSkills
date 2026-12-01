@@ -12,12 +12,14 @@ async function main() {
   const identity = inspectProjectRoot(projectRoot);
   if (!identity.valid || !['steam', 'pc'].includes(identity.platform)) throw new Error('--project-root must be a canonical Steam/PC project');
   let koreanTitle = null;
+  let patchVersion = null;
   let namingError = null;
   try {
-    ({ gameName: koreanTitle } = await resolveNswReleaseNaming(projectRoot, {
+    ({ gameName: koreanTitle, patchVersion } = await resolveNswReleaseNaming(projectRoot, {
       koreanTitle: option(args, 'korean-title') ?? null,
       legacyName: flag(args, 'legacy-name'),
       labelFolder: false,
+      patchVersion: option(args, 'patch-version') ?? null,
     }));
   } catch (error) {
     namingError = error;
@@ -29,16 +31,18 @@ async function main() {
   } else {
     // Canonical <install root>/_release first; the legacy in-project folders are read with a warning.
     const releaseRoot = releaseRootOfProject(projectRoot);
-    const canonical = namingError ? null : path.join(releaseRoot, steamReleaseFileName(koreanTitle, identity.projectId));
+    const canonical = namingError ? null : path.join(releaseRoot, steamReleaseFileName(koreanTitle, identity.projectId, patchVersion));
     const legacyNames = [...new Set([...(namingError ? [] : [koreanTitle]), null])];
-    const legacy = LEGACY_RELEASE_DIRS.flatMap((dir) => legacyNames.map((name) => ({
-      name, file: path.join(projectRoot, dir, steamReleaseFileName(name, identity.projectId)),
-    }))).find((candidate) => fs.existsSync(candidate.file));
+    // Legacy: pre-2026-11-19 "<제목> - <id>.zip" in _release, then the in-project folders.
+    const legacy = [...(namingError ? [] : [releaseRoot]), ...LEGACY_RELEASE_DIRS.map((dir) => path.join(projectRoot, dir))]
+      .flatMap((root) => legacyNames.map((name) => ({ name, file: path.join(root, steamReleaseFileName(name, identity.projectId)) })))
+      .find((candidate) => fs.existsSync(candidate.file));
     if (canonical && fs.existsSync(canonical)) zipPath = canonical;
     else if (legacy) {
-      process.stderr.write(`WARNING\tlegacy release location ${legacy.file}; move it to ${releaseRoot} on the next release\n`);
+      process.stderr.write(`WARNING\tlegacy release ${legacy.file}; the next release must be ${canonical ?? releaseRoot}\n`);
       zipPath = legacy.file;
       koreanTitle = legacy.name;
+      patchVersion = null;
     } else throw namingError ?? new Error(`Steam/PC release ZIP not found: ${canonical}`);
   }
   const receipt = await validateSteamRelease({
@@ -47,6 +51,7 @@ async function main() {
     overlayRoot: path.join(projectRoot, '40_build', 'overlay'),
     manifestPath: path.join(projectRoot, '40_build', 'PATCH_MANIFEST.tsv'),
     koreanTitle,
+    patchVersion,
   });
   process.stdout.write(`PASS\t${receipt.zipPath}\t${receipt.zipSha256}\tentries=${receipt.entries.length}\n`);
 }

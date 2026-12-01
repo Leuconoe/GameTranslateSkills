@@ -7,6 +7,7 @@ import {
   RELEASE_DIR,
   SPLIT_DIR,
   createDeterministicNswZip,
+  discoverAocRomfs,
   ensureReleaseRoot,
   fat32ReleaseWarning,
   normalizeTitleId,
@@ -61,12 +62,17 @@ async function main() {
   if (!samePath(exefsRoot, canonicalExefs)) {
     throw new Error(`NSW ExeFS release input must be canonical: ${canonicalExefs}`);
   }
-  // Default "<한국어 제목> - <ID>.zip" (fails closed without a Korean title); "<ID>.zip" only with --legacy-name.
-  const { gameName } = await resolveNswReleaseNaming(projectRoot, {
+  // DLC overlays staged as 40_build/layeredfs/<DLC TID>/romfs are packed too (atmosphere/contents/<DLC TID>/romfs/);
+  // --no-aoc leaves them out. Projects without DLC staging package exactly what they did before.
+  const aocRomfs = flag(args, 'no-aoc') ? [] : await discoverAocRomfs(projectRoot, titleId);
+  // Default "<한국어 제목> - <ID> - <patch version>.zip" (fails closed without a Korean title or patch version: --patch-version
+  // or _release/RELEASE_NOTES.md "패치 버전"); "<ID>.zip" only with --legacy-name.
+  const { gameName, patchVersion } = await resolveNswReleaseNaming(projectRoot, {
     koreanTitle: option(args, 'korean-title') ?? null,
     legacyName: flag(args, 'legacy-name'),
+    patchVersion: option(args, 'patch-version') ?? null,
   });
-  const fileName = nswReleaseFileName(gameName, titleId);
+  const fileName = nswReleaseFileName(gameName, titleId, patchVersion);
   // --split [--part-size 3990MiB]: also publish _release/split/<zip>.NNN; --split-only then moves the ZIP to superseded/.
   const splitOnly = flag(args, 'split-only');
   const split = splitOnly || flag(args, 'split');
@@ -79,19 +85,26 @@ async function main() {
   await fsp.rm(previousPath, { force: true });
 
   try {
-    await createDeterministicNswZip({ titleId, romfsRoot, exefsRoot, outputPath: temporaryPath });
+    await createDeterministicNswZip({ titleId, romfsRoot, exefsRoot, aocRomfs, outputPath: temporaryPath });
     const temporaryReceipt = await validateNswRelease({
       titleId,
       zipPath: temporaryPath,
       romfsRoot,
       exefsRoot,
+      aocRomfs,
       allowTemporaryName: true,
     });
     const newHash = temporaryReceipt.zipSha256;
 
-    // Release ZIPs for this Title ID under another name: the legacy "<ID>.zip" or "<other title> - <ID>.zip".
-    const otherNames = (await fsp.readdir(releaseRoot)).filter((name) =>
-      name !== fileName && (name.toUpperCase() === `${titleId}.ZIP` || parseNswReleaseFileName(name, titleId)));
+    // Release ZIPs for this Title ID under another name: legacy "<ID>.zip", "<title> - <ID>.zip" or another version.
+    // --keep-previous leaves ZIPs of other patch versions in _release untouched (neither conflicts nor superseded).
+    const keepPrevious = flag(args, 'keep-previous');
+    const otherNames = (await fsp.readdir(releaseRoot)).filter((name) => {
+      if (name === fileName) return false;
+      if (name.toUpperCase() === `${titleId}.ZIP`) return true;
+      const parsed = parseNswReleaseFileName(name, titleId);
+      return Boolean(parsed) && !(keepPrevious && parsed.patchVersion && parsed.patchVersion !== patchVersion);
+    });
     const currentHash = await hashOrNull(outputPath);
     let renameFrom = null;
     if (currentHash === null && otherNames.length === 1
@@ -126,7 +139,7 @@ async function main() {
     }
     for (const leftover of leftovers) await supersedeRelease(leftover, releaseRoot);
 
-    const receipt = await validateNswRelease({ titleId, zipPath: outputPath, romfsRoot, exefsRoot, gameName });
+    const receipt = await validateNswRelease({ titleId, zipPath: outputPath, romfsRoot, exefsRoot, aocRomfs, gameName, patchVersion });
     const stats = await fsp.stat(outputPath);
     const manifest = {
       schema_version: 1,
@@ -135,6 +148,7 @@ async function main() {
       base_title_id: titleId,
       release_filename: gameName ? 'korean-title' : 'legacy-id',
       korean_title: gameName,
+      patch_version: patchVersion,
       project_root: `_work/${titleId}`,
       archive_path: `${RELEASE_DIR}/${fileName}`,
       archive_root: `atmosphere/contents/${titleId}/romfs/`,
@@ -142,6 +156,14 @@ async function main() {
       ...(receipt.entries.some((entry) => entry.path.startsWith(`atmosphere/contents/${titleId}/exefs/`)) ? {
         exefs_root: `atmosphere/contents/${titleId}/exefs/`,
         source_exefs: `40_build/layeredfs/${titleId}/exefs`,
+      } : {}),
+      ...(aocRomfs.length ? {
+        aoc_romfs: aocRomfs.map((aoc) => ({
+          title_id: aoc.titleId,
+          archive_root: `atmosphere/contents/${aoc.titleId}/romfs/`,
+          source_romfs: `40_build/layeredfs/${aoc.titleId}/romfs`,
+          entry_count: receipt.entries.filter((entry) => entry.path.startsWith(`atmosphere/contents/${aoc.titleId}/romfs/`)).length,
+        })),
       } : {}),
       entry_count: receipt.entries.length,
       size_bytes: stats.size,
@@ -170,7 +192,7 @@ async function main() {
     const fat32Warning = await fat32ReleaseWarning(receipt.entries, outputPath);
     if (fat32Warning) process.stderr.write(`WARNING\t${fat32Warning}\n`);
     const splitNote = manifest.distribution ? `\tsplit=${manifest.distribution.parts.length}${splitOnly ? '\tzip=superseded' : ''}` : '';
-    process.stdout.write(`PASS\t${outputPath}\t${receipt.zipSha256}\tentries=${receipt.entries.length}\treused=${reused}${splitNote}\n`);
+    process.stdout.write(`PASS\t${outputPath}\t${receipt.zipSha256}\tentries=${receipt.entries.length}\treused=${reused}${aocRomfs.length ? `\taoc=${aocRomfs.map((aoc) => aoc.titleId).join(',')}` : ''}${splitNote}\n`);
   } finally {
     await fsp.rm(temporaryPath, { force: true });
     await fsp.rm(previousPath, { force: true });

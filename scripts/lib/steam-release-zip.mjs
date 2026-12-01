@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createDeterministicZip, inspectDeterministicZip, sanitizeReleaseGameName, sha256File } from './nsw-release-zip.mjs';
+import { createDeterministicZip, inspectDeterministicZip, normalizePatchVersion, sanitizeReleaseGameName, sha256File } from './nsw-release-zip.mjs';
 import { normalizeProjectId, projectPlatformFromId } from './project-identity.mjs';
 
 export const steamPatchManifestHeader = [
@@ -146,19 +146,20 @@ export async function createDeterministicSteamZip({ projectId, overlayRoot, mani
   return createDeterministicZip({ files, outputPath });
 }
 
-// "<한국어 제목> - <project-id>.zip"; koreanTitle null → legacy "<project-id>.zip" (--legacy-name only).
-export function steamReleaseFileName(koreanTitle, projectId) {
+// "<한국어 제목> - <project-id> - <patch version>.zip" (patchVersion null → pre-2026-11-19 "<한국어 제목> - <project-id>.zip",
+// legacy read only); koreanTitle null → legacy "<project-id>.zip" (--legacy-name only).
+export function steamReleaseFileName(koreanTitle, projectId, patchVersion = null) {
   const id = normalizeSteamProjectId(projectId);
   if (koreanTitle == null) return `${id}.zip`;
   const name = sanitizeReleaseGameName(koreanTitle);
   if (!name) throw new Error(`Steam/PC release Korean title is empty after sanitizing: ${JSON.stringify(koreanTitle)}`);
-  return `${name} - ${id}.zip`;
+  return `${name} - ${id}${patchVersion == null ? '' : ` - ${normalizePatchVersion(patchVersion)}`}.zip`;
 }
 
-export async function validateSteamRelease({ projectId, zipPath, overlayRoot, manifestPath, allowTemporaryName = false, koreanTitle = null }) {
+export async function validateSteamRelease({ projectId, zipPath, overlayRoot, manifestPath, allowTemporaryName = false, koreanTitle = null, patchVersion = null }) {
   const id = normalizeSteamProjectId(projectId);
   const resolvedZip = path.resolve(zipPath);
-  const expectedName = steamReleaseFileName(koreanTitle, id);
+  const expectedName = steamReleaseFileName(koreanTitle, id, patchVersion);
   if (!allowTemporaryName && path.basename(resolvedZip) !== expectedName) throw new Error(`Steam/PC release filename must be exactly ${expectedName}`);
   if (!allowTemporaryName && !['_release', '60_release', 'releases'].includes(path.basename(path.dirname(resolvedZip)).toLowerCase())) {
     throw new Error('Steam/PC release ZIP must be directly under <install root>/_release (legacy: 60_release, 40_build/releases)');

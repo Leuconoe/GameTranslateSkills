@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createDeterministicNswZip, createDeterministicZip, nswReleaseFileName, parseNswReleaseFileName, validateNswRelease } from '../scripts/lib/nsw-release-zip.mjs';
+import { createDeterministicNswZip, createDeterministicZip, discoverAocRomfs, isAocTitleIdOf, nswReleaseFileName, parseNswReleaseFileName, validateNswRelease } from '../scripts/lib/nsw-release-zip.mjs';
 
 test('NSW release accepts one ExeFS main and still validates RomFS-only archives', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nsw-release-exefs-'));
@@ -45,6 +45,16 @@ test('NSW release accepts one ExeFS main and still validates RomFS-only archives
     await assert.rejects(validateNswRelease({ titleId, zipPath: titledZip, romfsRoot, gameName: 'Other' }), /filename must be exactly/);
     assert.equal(nswReleaseFileName('Bluey’s Quest: Gold Pen? [0100EF802631A000]', '0100EF802631A000'), 'Bluey’s Quest Gold Pen - 0100EF802631A000.zip');
     assert.equal(parseNswReleaseFileName('A  B - 0100EF802631A000.zip', '0100EF802631A000'), null);
+    // 2026-11-19 rule: "<한국어 제목> - <TID> - <patch version>.zip".
+    assert.equal(nswReleaseFileName('크레이지 체인', '0100020023EB6000', '0.0.2'), '크레이지 체인 - 0100020023EB6000 - v0.0.2.zip');
+    assert.throws(() => nswReleaseFileName('A', '0100020023EB6000', 'r11'), /Patch version/);
+    assert.deepEqual(parseNswReleaseFileName('크레이지 체인 - 0100020023EB6000 - v0.0.2.zip', '0100020023EB6000'), { gameName: '크레이지 체인', patchVersion: 'v0.0.2' });
+    assert.deepEqual(parseNswReleaseFileName('A - 0100020023EB6000.zip', '0100020023EB6000'), { gameName: 'A', patchVersion: null });
+    const versionedZip = path.join(legacyRoot, `Clockwork Rayline - ${titleId} - v0.0.3.zip`);
+    await fs.copyFile(legacyZip, versionedZip);
+    await validateNswRelease({ titleId, zipPath: versionedZip, romfsRoot, gameName: 'Clockwork Rayline', patchVersion: 'v0.0.3' });
+    await assert.rejects(validateNswRelease({ titleId, zipPath: versionedZip, romfsRoot, gameName: 'Clockwork Rayline', patchVersion: 'v0.0.4' }), /filename must be exactly/);
+    await assert.rejects(validateNswRelease({ titleId, zipPath: titledZip, romfsRoot, gameName: 'Clockwork Rayline', patchVersion: 'v0.0.3' }), /filename must be exactly/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
@@ -84,6 +94,47 @@ test('NSW release rejects a double-nested overlay (romfs/romfs/...) in the packa
     await createDeterministicNswZip({ titleId, romfsRoot, outputPath: zipPath });
     const receipt = await validateNswRelease({ titleId, zipPath, romfsRoot });
     assert.deepEqual(receipt.entries.map((entry) => entry.path), [`${contentRoot}/romfs/data/foo.bin`]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('NSW release packs staged DLC (AddOnContent) overlays under their own Title IDs only when given', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'nsw-release-aoc-'));
+  const titleId = '010044800D2EC000';
+  const aocId = '010044800D2ED001';
+  try {
+    assert.equal(isAocTitleIdOf(titleId, aocId), true);
+    assert.equal(isAocTitleIdOf(titleId, '010044800D2EC800'), false); // update
+    assert.equal(isAocTitleIdOf(titleId, '010044800D2ED000'), false); // AOC base itself
+    assert.equal(isAocTitleIdOf(titleId, '0100983013C9B001'), false);
+    const project = path.join(root, '_work', titleId);
+    const layered = path.join(project, '40_build', 'layeredfs');
+    const romfsRoot = path.join(layered, titleId, 'romfs');
+    const aocRoot = path.join(layered, aocId, 'romfs');
+    await fs.mkdir(romfsRoot, { recursive: true });
+    await fs.mkdir(aocRoot, { recursive: true });
+    await fs.mkdir(path.join(layered, '010044800D2EC800', 'romfs'), { recursive: true }); // non-AOC: ignored
+    await fs.writeFile(path.join(romfsRoot, 'base.dat'), 'base');
+    await fs.writeFile(path.join(aocRoot, 'dlc.dat'), 'dlc');
+    const aocRomfs = await discoverAocRomfs(project, titleId);
+    assert.deepEqual(aocRomfs.map((aoc) => aoc.titleId), [aocId]);
+
+    const releases = path.join(root, 'releases');
+    const zipPath = path.join(releases, `${titleId}.zip`);
+    await createDeterministicNswZip({ titleId, romfsRoot, aocRomfs, outputPath: zipPath });
+    const receipt = await validateNswRelease({ titleId, zipPath, romfsRoot, aocRomfs });
+    assert.deepEqual(receipt.entries.map((entry) => entry.path), [
+      `atmosphere/contents/${titleId}/romfs/base.dat`,
+      `atmosphere/contents/${aocId}/romfs/dlc.dat`,
+    ]);
+    // Without the DLC list the same ZIP is refused (default contract unchanged), and DLC bytes are compared.
+    await assert.rejects(validateNswRelease({ titleId, zipPath, romfsRoot }), /ZIP entry must use/);
+    await fs.writeFile(path.join(aocRoot, 'dlc.dat'), 'DLC changed');
+    await assert.rejects(validateNswRelease({ titleId, zipPath, romfsRoot, aocRomfs }), /mismatch/);
+    await assert.rejects(createDeterministicNswZip({ titleId, romfsRoot, aocRomfs: [{ titleId: '0100983013C9B001', romfsRoot: aocRoot }], outputPath: path.join(releases, 'x.zip') }), /not an AddOnContent/);
+    await fs.mkdir(path.join(aocRoot, 'romfs'));
+    await assert.rejects(createDeterministicNswZip({ titleId, romfsRoot, aocRomfs, outputPath: path.join(releases, 'y.zip') }), /Double-nested/);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

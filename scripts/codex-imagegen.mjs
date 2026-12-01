@@ -39,6 +39,8 @@ export const buildAgyPrompt = (args) => `Use the image-generator subagent. The i
 export const buildUnityPrompt = ({ ja, ko, style }) => 'Edit this image: replace ONLY the Japanese lettering '
   + `「${ja}」 with the Korean 「${ko}」 in exactly the same lettering style` + (style ? ` (${style})` : '')
   + '. Keep every other pixel, ornament, layout, colors, position and transparency unchanged. '
+  + 'Where the Korean is shorter than the Japanese, fill the freed space with the plain surrounding background: '
+  + 'add no new shapes, blobs, glows or highlights. '
   + 'Spell every Hangul syllable exactly as given and keep it clearly legible.';
 
 // GPT-image limits on Unity AI: each side >= 256, aspect <= 3:1, sides multiples of 16. The source is scaled by

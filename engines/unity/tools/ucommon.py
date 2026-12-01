@@ -21,6 +21,7 @@ except ImportError:
 JP = re.compile(r'[぀-ヿ一-鿿ｦ-ﾟ]')
 SA = 'Data/StreamingAssets/'
 U3D_REL = 'Data/data.unity3d'
+LOOSE = re.compile(r'Data/(level\d+|sharedassets\d+\.assets|resources\.assets)')  # loose player serialized files
 _GEN = {}
 
 
@@ -34,9 +35,10 @@ def dummy_dir(rom):
 
 
 def load_env(src, rel='', rom=None):
-    """UnityPy env; data.unity3d gets a TypeTreeGenerator over the DummyDll (when one exists)."""
+    """UnityPy env; data.unity3d and loose player files (Data/levelN, sharedassetsN.assets, resources.assets: typetrees
+    stripped) get a TypeTreeGenerator over the DummyDll (when one exists)."""
     env = UnityPy.load(str(src) if isinstance(src, Path) else src)
-    d = dummy_dir(rom) if rel == U3D_REL and rom else None
+    d = dummy_dir(rom) if (rel == U3D_REL or LOOSE.fullmatch(rel or '')) and rom else None
     if d:
         ver = env.objects[0].assets_file.unity_version
         if ver not in _GEN:
@@ -44,6 +46,8 @@ def load_env(src, rel='', rom=None):
             _GEN[ver] = TypeTreeGenerator(ver)
             _GEN[ver].load_local_dll_folder(str(d))
         env.typetree_generator = _GEN[ver]
+    if rom and LOOSE.fullmatch(rel or ''):  # an overlay copy resolves externals (MonoScripts, .resS) in romfs_original
+        env.path = str(Path(rom) / Path(rel).parent)
     return env
 
 

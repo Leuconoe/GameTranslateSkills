@@ -1,6 +1,7 @@
 """supp_text.py - Unity supplement text classes (outside master TSV / Utage scenario).
 
   python -I supp_text.py extract -p <_work/TID> [--prefix GS|key] [--bundle-dirs model,pc/AssetBundle]
+        [--loose Data/level1,...] [--latin]  (loose player files use the DummyDll typetrees; --latin keeps English UI)
         [--key-fields Class.field,...] [--force]
         -> 30_translation/text/supplement/SUPP_MANIFEST.tsv (refuses overwrite); lookup-key fields (KEY_FIELDS + the
         --key-fields list, `I2.<term>` for one I2 term) and I2 kana-reading terms (KEY_I2_TERMS) are never extracted
@@ -9,7 +10,8 @@
 Inject / verify of these rows: unity_adapter (bulk_tool inject/verify, or `unity_adapter.py inject|verify --manifest`).
 
 Classes (column `class`, also first notes field):
-  ui_prefab      StreamingAssets/<bundle dirs> MonoBehaviour UI fields (typetree present)
+  ui_prefab      StreamingAssets/<bundle dirs> MonoBehaviour UI fields (typetree present) + --loose player files
+                 (typetrees from the DummyDll; --latin also keeps hard-coded English UI values)
   u3d_ui         Data/data.unity3d MonoBehaviour UI fields (typetree stripped -> generated from the Il2CppDumper DummyDll,
                  see ucommon.dummy_dir); resources.assets skipped except the I2 source
   u3d_i2         data.unity3d I2.Loc.LanguageSourceAsset, `ja` language column (raw codec below)
@@ -67,8 +69,10 @@ def i2_key(term, key_fields):
     return bool(KEY_I2_TERMS.search(term)) or ('I2', term) in key_fields
 
 
-def keep_ui(s):
-    return bool(JP.search(s)) and not PLACEHOLDER.search(s)
+def keep_ui(s, latin=False):
+    """screen-facing candidate: Japanese text, or (latin=True, a title whose source slot shows hard-coded English UI)
+    any value with a 2+ letter Latin word"""
+    return bool(JP.search(s) or (latin and re.search(r'[A-Za-z]{2}', s))) and not PLACEHOLDER.search(s)
 
 
 def script_name(o):
@@ -179,7 +183,7 @@ def ta_set(s, li, ci, v):
 
 
 # ---------------- extract ----------------
-def units(env, rel, key_fields=KEY_FIELDS):
+def units(env, rel, key_fields=KEY_FIELDS, latin=False):
     """Yield (class, source_key, value, script/asset name) for every owned unit of one Unity file (key fields skipped)."""
     u3d = rel == U3D_REL
     for o in env.objects:
@@ -214,7 +218,7 @@ def units(env, rel, key_fields=KEY_FIELDS):
             v = t
             for k in f.split('.'):
                 v = v[int(k)] if isinstance(v, list) else v[k]
-            if keep_ui(v):
+            if keep_ui(v, latin):
                 yield ('u3d_ui' if u3d else 'ui_prefab'), f'{an}|{o.path_id}|{f}', v, cn
 
 
@@ -247,7 +251,7 @@ def bundle_files(rom, dirs):
     return out
 
 
-def extract(prj, prefix, dirs, key_fields=KEY_FIELDS):
+def extract(prj, prefix, dirs, key_fields=KEY_FIELDS, loose=(), latin=False):
     from meta_literals import META_REL, texts
     rom = prj / '10_extract' / 'romfs_original'
     man = prj / '30_translation' / 'text' / 'translation_manifest.tsv'
@@ -260,13 +264,13 @@ def extract(prj, prefix, dirs, key_fields=KEY_FIELDS):
                      'notes': cls + (';esc' if flag else '') + (f';{extra}' if extra else '')})
         stats[cls] += 1
 
-    for rel in bundle_files(rom, dirs) + [U3D_REL]:
+    for rel in bundle_files(rom, dirs) + [U3D_REL] + list(loose):
         try:
             env = load_env(rom / rel, rel, rom)
         except Exception:
             stats['load_error'] += 1
             continue
-        for cls, key, v, cn in units(env, rel, key_fields):
+        for cls, key, v, cn in units(env, rel, key_fields, latin):
             add(cls, rel, key, v, f'cls={cn}')
     main_ja = {r['ja'] for r in read_manifest(man)} if man.exists() else set()
     seen = set()
@@ -288,6 +292,14 @@ def extract(prj, prefix, dirs, key_fields=KEY_FIELDS):
     print(f'SUPP rows={len(rows)} {dict(stats)} -> {out}')
 
 
+def raw_objs(env):
+    """{(assets name | '', path_id): raw}; a loose serialized file loaded from bytes gets a random name, so a single
+    assets file is keyed by path_id only (bundles keep their CAB names)."""
+    objs = list(env.objects)
+    multi = len({o.assets_file.name for o in objs}) > 1
+    return {(o.assets_file.name if multi else '', o.path_id): o.get_raw_data() for o in objs}
+
+
 def noop(prj, manifest):
     """Every owned file rewritten with value = ja: all objects must stay raw-identical."""
     import unity_adapter as ua
@@ -298,8 +310,7 @@ def noop(prj, manifest):
     bad = 0
     for rel, es in sorted(edits.items()):
         data = ua.apply_file(rom / rel, rel, es, rom)
-        a = {(o.assets_file.name, o.path_id): o.get_raw_data() for o in UnityPy.load(str(rom / rel)).objects}
-        b = {(o.assets_file.name, o.path_id): o.get_raw_data() for o in UnityPy.load(data).objects}
+        a, b = raw_objs(UnityPy.load(str(rom / rel))), raw_objs(UnityPy.load(data))
         bad += a != b
     print(f'supp noop rows={len(rows)} files={len(edits)} bad_files={bad}')
     return 1 if bad else 0
@@ -351,6 +362,7 @@ def selftest():
     assert [k for _, k, _, _ in units(NS(objects=[i2o]), U3D_REL)] == ['resources.assets|7|term:Menu/Start']
     assert lit_keep('ガチャを引く') == (True, '') and lit_keep('エラーです')[1] == 'dev_log'
     assert lit_keep('剣')[1] == 'single_kanji' and lit_keep('a,b,c')[1] == 'no_jp'
+    assert keep_ui('はい') and not keep_ui('New Game') and keep_ui('New Game', True) and not keep_ui('x1.2', True)
     print('supp_text selftest OK')
 
 
@@ -362,6 +374,8 @@ def main():
     ap.add_argument('--bundle-dirs', default='model,pc/AssetBundle')
     ap.add_argument('--manifest')
     ap.add_argument('--key-fields', default='', help='extra Class.field lookup-key fields to skip (added to KEY_FIELDS)')
+    ap.add_argument('--loose', default='', help='loose serialized files to scan too, e.g. Data/level1,Data/level29')
+    ap.add_argument('--latin', action='store_true', help='also keep Latin-letter UI values (hard-coded English UI)')
     ap.add_argument('--force', action='store_true')
     a = ap.parse_args()
     if a.cmd == 'selftest':
@@ -371,7 +385,8 @@ def main():
         if (prj / '30_translation/text/supplement/SUPP_MANIFEST.tsv').exists() and not a.force:
             sys.exit('refuse: SUPP_MANIFEST.tsv exists')
         return extract(prj, a.prefix, a.bundle_dirs.split(','),
-                       KEY_FIELDS | {tuple(s.split('.', 1)) for s in a.key_fields.split(',') if s})
+                       KEY_FIELDS | {tuple(s.split('.', 1)) for s in a.key_fields.split(',') if s},
+                       [s for s in a.loose.split(',') if s], a.latin)
     return noop(prj, a.manifest or prj / '30_translation/text/supplement/SUPP_MANIFEST.tsv')
 
 

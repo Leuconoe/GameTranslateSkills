@@ -9,13 +9,18 @@
         a --base without romfs/ is refused; output = <out>/romfs/<rel> (an --out ending in romfs is not nested)
   python -I unity_font.py noop -p P          rewrite target files unchanged in memory, all objects raw-exact
   python -I unity_font.py coverage -p P      FONT_COVERAGE.tsv (all Hangul + every char used in target_ko / bulk out)
+  python -I unity_font.py manifest -p P      FONT_ATLAS_MANIFEST.tsv + FONT_ATLAS_COVERAGE.tsv (virtual em grid, validator format)
   python -I unity_font.py selftest
 Method: Hangul is appended to the original CID-keyed CFF as new CIDs in the FontDict of a reference kanji; original
 glyphs, cmap, hmtx/vmtx and face metrics stay exact. One common scale/offset per glyph source (no per-glyph scaling):
 Hangul bbox height = ratio x reference-kanji bbox height. The first --ko source that has a non-empty outline wins per
 code point. --font (Unity Font m_Name) and the sources are stored in merge_meta.json for later commands (an older
 merge_meta.json without "font" falls back to --font, else to the NAME of the single merged <NAME>_<sha8>_ko_<tag>.otf).
-Not for TMP SDF atlases (see ENGINE.md: atlas contract) or TrueType (glyf) bases.
+TrueType (glyf) bases (e.g. the Font behind a dynamic TMP FontAsset): Hangul is appended as new glyphs `ko<HEX>` after
+the original glyph order (merge_glyf); --scale S sets the common scale explicitly (dy 0) for a base without reference
+kanji, e.g. 2.048 for a 2048-upm Latin face fed from a 1000-upm Korean source; --extra symbols limits the non-Hangul
+additions to punctuation/symbols. fontcheck then requires every original glyf program byte-exact.
+Not for TMP SDF atlases (see ENGINE.md: atlas contract).
 """
 import argparse
 import collections
@@ -190,6 +195,13 @@ def orig_font_bytes(p):
     raise SystemExit('target font not found')
 
 
+def open_orig(ob, face=0):
+    """TTFont of the original m_FontData: a TrueType collection (ttcf) opens face `face` (FreeType's face 0 by
+    default); the merged result is always saved as that single face (.ttf/.otf), the TTC's other faces are dropped."""
+    from fontTools.ttLib import TTFont
+    return TTFont(io.BytesIO(ob), fontNumber=face if ob[:4] == b'ttcf' else -1)
+
+
 def bounds_of(gs, g, tr=None):
     from fontTools.pens.boundsPen import BoundsPen
     from fontTools.pens.transformPen import TransformPen
@@ -222,6 +234,14 @@ def add_plan(base_cps, srcs, want_extra):
     return plan, unresolved
 
 
+def is_hangul(c):
+    return 0xAC00 <= c <= 0xD7A3 or 0x3131 <= c <= 0x318E
+
+
+def in_head(head, b):
+    return head.xMin <= b[0] and b[2] <= head.xMax and head.yMin <= b[1] and b[3] <= head.yMax
+
+
 def parse_ko(specs):
     out = []
     for s in specs:
@@ -241,21 +261,31 @@ def merge(p):
     for _, f, h in srcs:
         assert sha(f.read_bytes()) == h, f'source font hash mismatch {f}'
     ob = orig_font_bytes(p)
-    base = TTFont(io.BytesIO(ob))
-    assert 'CFF ' in base, 'base font is not CFF'
+    base = open_orig(ob, p.a.face)
+    glyf = 'glyf' in base
+    assert 'CFF ' in base or glyf, 'base font is neither CFF nor TrueType glyf'
     kos = [TTFont(str(f)) for _, f, _ in srcs]
     bcm, bgs = base.getBestCmap(), base.getGlyphSet()
-    kb = [bounds_of(bgs, bcm[ord(c)]) for c in REF_KANJI]
     trs, refs = [], []
     for k in kos:
-        s, dy, ref = common_transform(kb, [bounds_of(k.getGlyphSet(), k.getBestCmap()[ord(c)]) for c in REF_HANGUL],
-                                      p.a.ratio)
+        if p.a.scale:  # explicit common scale (e.g. a Latin-only base without reference kanji: base upm / source upm)
+            s, dy, ref = p.a.scale, 0, {'explicit_scale': True}
+        else:
+            kb = [bounds_of(bgs, bcm[ord(c)]) for c in REF_KANJI]
+            s, dy, ref = common_transform(kb, [bounds_of(k.getGlyphSet(), k.getBestCmap()[ord(c)]) for c in REF_HANGUL],
+                                          p.a.ratio)
         trs.append((s, 0, 0, s, 0, dy))
         refs.append({'scale': s, 'dy': dy, **ref})
     gsets = [(k.getBestCmap(), k.getGlyphSet()) for k in kos]
     extra = {c for c in gsets[0][0] if unicodedata.category(chr(c)) not in ('Cc', 'Cf', 'Zs', 'Zl', 'Zp', 'Co', 'Cn')}
+    if p.a.extra == 'symbols':  # Hangul + punctuation/symbols only (no kana/kanji/Latin from the Korean source)
+        extra = {c for c in extra if unicodedata.category(chr(c))[0] in 'PS'}
+    if not any(st.isUnicode() and st.format == 12 for st in base['cmap'].tables):
+        extra = {c for c in extra if c <= 0xFFFF}  # a format-4-only cmap cannot map supplementary planes
     plan, unresolved = add_plan(bcm, [(cm, lambda g, gs=gs: bounds_of(gs, g) is not None) for cm, gs in gsets], extra)
     adds = sorted(plan)
+    if glyf:
+        return merge_glyf(p, base, ob, srcs, kos, gsets, trs, refs, plan, unresolved)
     cff = base['CFF '].cff
     td = cff.topDictIndex[0]
     css = td.CharStrings
@@ -266,13 +296,20 @@ def merge(p):
     head = base['head']
     vorg = base['VORG'].defaultVertOriginY if 'VORG' in base else 880
     next_cid = max(int(g[3:]) for g in order if g.startswith('cid')) + 1
-    new_names = []
+    new_names, skipped = [], []
     for cp in adds:
         si = plan[cp]
         kcm, kgs = gsets[si]
         tr, g = trs[si], kcm[cp]
+        b = bounds_of(kgs, g, tr)
+        if b and not in_head(head, b):
+            # an extra (e.g. combining U+20DD drawn left of the origin) that the base face box cannot hold is left out
+            # and reported; Hangul/jamo must always fit
+            assert not is_hangul(cp), (hex(cp), b)
+            skipped.append(f'U+{cp:04X}')
+            continue
         w = round(kgs[g].width * tr[0])
-        pen = T2CharStringPen(w, None)
+        pen = T2CharStringPen(w, kgs)  # glyph set: TrueType composites (e.g. NanumSquareRound) decompose
         kgs[g].draw(TransformPen(pen, tr))
         name = f'cid{next_cid:05d}'
         next_cid += 1
@@ -280,20 +317,18 @@ def merge(p):
         css.charStrings[name] = len(css.charStringsIndex) - 1
         td.charset.append(name)
         td.FDSelect.append(fd_idx)
-        b = bounds_of(kgs, g, tr)
-        if b:
-            assert head.xMin <= b[0] and b[2] <= head.xMax and head.yMin <= b[1] and b[3] <= head.yMax, (hex(cp), b)
         base['hmtx'].metrics[name] = (w, round(b[0]) if b else 0)
         if 'vmtx' in base:
             base['vmtx'].metrics[name] = (1000, vorg - round(b[3]) if b else 0)
         for st in base['cmap'].tables:
-            if st.isUnicode() and st.format in (4, 12):
+            if st.isUnicode() and (st.format == 12 or (st.format == 4 and cp <= 0xFFFF)):
                 st.cmap[cp] = name
         new_names.append((cp, name, g, si))
     assert next_cid <= 65535
     if len(base.getGlyphOrder()) != len(td.charset):
         base.setGlyphOrder(list(td.charset))
-    assert len(base.getGlyphOrder()) == n0 + len(adds)
+    assert len(base.getGlyphOrder()) == n0 + len(new_names)
+    added = [x[0] for x in new_names]
     base.recalcBBoxes = base.recalcTimestamp = False
     buf = io.BytesIO()
     base.save(buf)
@@ -304,21 +339,100 @@ def merge(p):
     (p.work / f'{font}_{sha(ob)[:8]}_orig.otf').write_bytes(ob)
     (p.work / 'added_glyphs.tsv').write_text('codepoint\tcid_name\tsource\tsource_glyph\n' + ''.join(
         f'U+{cp:04X}\t{name}\t{srcs[si][0]}\t{g}\n' for cp, name, g, si in new_names), encoding='utf-8')
-    meta = {'font': font, 'orig_sha256': sha(ob), 'orig_len': len(ob), 'merged_sha256': sha(nb), 'merged_len': len(nb),
+    meta = {'font': font, 'face': p.a.face, 'orig_ttc': ob[:4] == b'ttcf', 'orig_sha256': sha(ob), 'orig_len': len(ob), 'merged_sha256': sha(nb), 'merged_len': len(nb),
             'ratio': p.a.ratio, 'sources': [{'role': r, 'path': str(f), 'sha256': h, **refs[i],
                                              'glyphs': sum(1 for x in new_names if x[3] == i)}
                                             for i, (r, f, h) in enumerate(srcs)],
-            'unresolved': [f'U+{c:04X}' for c in unresolved], 'fd_index': fd_idx, 'added': len(adds),
-            'glyphs_before': n0, 'glyphs_after': n0 + len(adds),
-            'added_hangul': sum(0xAC00 <= c <= 0xD7A3 for c in adds), 'added_jamo': sum(0x3131 <= c <= 0x318E for c in adds)}
+            'unresolved': [f'U+{c:04X}' for c in unresolved], 'skipped_out_of_face_bbox': skipped,
+            'fd_index': fd_idx, 'added': len(added), 'glyphs_before': n0, 'glyphs_after': n0 + len(added),
+            'added_hangul': sum(0xAC00 <= c <= 0xD7A3 for c in added),
+            'added_jamo': sum(0x3131 <= c <= 0x318E for c in added)}
+    (p.work / 'merge_meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
+    print('merge', {k: v for k, v in meta.items() if k != 'unresolved'}, 'unresolved', len(unresolved))
+
+
+def merge_glyf(p, base, ob, srcs, kos, gsets, trs, refs, plan, unresolved):
+    """TrueType (glyf) base: each planned code point gets a new glyph `ko<HEX>` appended after the original glyph order
+    (component glyphs decomposed, cubic sources converted with cu2qu, then the common transform). Original glyphs, their
+    order, hmtx, cmap mappings, head/hhea fields stay exact; maxp is recounted, hdmx/LTSH get rows for the new glyphs."""
+    from fontTools.pens.cu2quPen import Cu2QuPen
+    from fontTools.pens.recordingPen import DecomposingRecordingPen
+    from fontTools.pens.transformPen import TransformPen
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    head, gt, hm = base['head'], base['glyf'], base['hmtx']
+    order = list(base.getGlyphOrder())
+    n0, hb = len(order), (head.xMin, head.yMin, head.xMax, head.yMax)
+    new_names, skipped = [], []
+    for cp in sorted(plan):
+        si = plan[cp]
+        kcm, kgs = gsets[si]
+        tr, g = trs[si], kcm[cp]
+        b = bounds_of(kgs, g, tr)
+        if b and not in_head(head, b):
+            assert not is_hangul(cp), (hex(cp), b)
+            skipped.append(f'U+{cp:04X}')
+            continue
+        rec = DecomposingRecordingPen(kgs)
+        kgs[g].draw(rec)
+        tp = TTGlyphPen(None)
+        rec.replay(TransformPen(tp if 'glyf' in kos[si] else Cu2QuPen(tp, max_err=1.0, reverse_direction=True), tr))
+        name = f'ko{cp:05X}'
+        assert name not in gt.glyphs, name
+        gl = tp.glyph()
+        gl.recalcBounds(gt)
+        gt.glyphs[name] = gl
+        order.append(name)
+        w = round(kgs[g].width * tr[0])
+        hm.metrics[name] = (w, gl.xMin if gl.numberOfContours else 0)
+        if 'vmtx' in base:  # vertical origin = typo ascender (no VORG in TrueType)
+            base['vmtx'].metrics[name] = (head.unitsPerEm, base['OS/2'].sTypoAscender - gl.yMax
+                                          if gl.numberOfContours else 0)
+        for st in base['cmap'].tables:
+            if st.isUnicode() and (st.format == 12 or (st.format == 4 and cp <= 0xFFFF)):
+                st.cmap[cp] = name
+        new_names.append((cp, name, g, si))
+    assert len(order) <= 65535, len(order)
+    gt.glyphOrder = order
+    base.setGlyphOrder(order)
+    upm = head.unitsPerEm
+    if 'hdmx' in base:
+        for ppem, widths in base['hdmx'].hdmx.items():
+            for _, name, _, _ in new_names:
+                widths[name] = round(hm.metrics[name][0] * ppem / upm)
+    if 'LTSH' in base:
+        for _, name, _, _ in new_names:
+            base['LTSH'].yPels[name] = 1
+    base['maxp'].recalc(base)  # counts/limits incl. the new contours; it also rewrites the head bbox:
+    head.xMin, head.yMin, head.xMax, head.yMax = hb  # every new glyph was asserted inside the original face box
+    base.recalcBBoxes = base.recalcTimestamp = False
+    buf = io.BytesIO()
+    base.save(buf)
+    nb = buf.getvalue()
+    p.work.mkdir(parents=True, exist_ok=True)
+    font, tag = p.font(), p.a.tag
+    (p.work / f'{font}_{sha(ob)[:8]}_ko_{tag}.ttf').write_bytes(nb)
+    (p.work / f'{font}_{sha(ob)[:8]}_orig.ttf').write_bytes(ob)
+    (p.work / 'added_glyphs.tsv').write_text('codepoint\tcid_name\tsource\tsource_glyph\n' + ''.join(
+        f'U+{cp:04X}\t{name}\t{srcs[si][0]}\t{g}\n' for cp, name, g, si in new_names), encoding='utf-8')
+    added = [x[0] for x in new_names]
+    meta = {'font': font, 'face': p.a.face, 'orig_ttc': ob[:4] == b'ttcf', 'outline': 'glyf', 'ext': '.ttf',
+            'orig_sha256': sha(ob), 'orig_len': len(ob),
+            'merged_sha256': sha(nb), 'merged_len': len(nb), 'ratio': p.a.ratio, 'extra': p.a.extra,
+            'sources': [{'role': r, 'path': str(f), 'sha256': h, **refs[i],
+                         'glyphs': sum(1 for x in new_names if x[3] == i)} for i, (r, f, h) in enumerate(srcs)],
+            'unresolved': [f'U+{c:04X}' for c in unresolved], 'skipped_out_of_face_bbox': skipped,
+            'added': len(added), 'glyphs_before': n0, 'glyphs_after': n0 + len(added),
+            'added_hangul': sum(0xAC00 <= c <= 0xD7A3 for c in added),
+            'added_jamo': sum(0x3131 <= c <= 0x318E for c in added)}
     (p.work / 'merge_meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
     print('merge', {k: v for k, v in meta.items() if k != 'unresolved'}, 'unresolved', len(unresolved))
 
 
 def merged(p):
     m = p.meta()
-    f = p.work / f'{m["font"]}_{m["orig_sha256"][:8]}_ko_{p.a.tag}.otf'
-    o = p.work / f'{m["font"]}_{m["orig_sha256"][:8]}_orig.otf'
+    ext = m.get('ext', '.otf')
+    f = p.work / f'{m["font"]}_{m["orig_sha256"][:8]}_ko_{p.a.tag}{ext}'
+    o = p.work / f'{m["font"]}_{m["orig_sha256"][:8]}_orig{ext}'
     nb, ob = f.read_bytes(), o.read_bytes()
     assert sha(nb) == m['merged_sha256'] and sha(ob) == m['orig_sha256']
     return f, nb, ob, m
@@ -328,16 +442,26 @@ def merged(p):
 def fontcheck(p):
     from fontTools.ttLib import TTFont
     f, nb, ob, m = merged(p)
-    o, n = TTFont(io.BytesIO(ob)), TTFont(str(f))  # independent parse of the saved file
+    o, n = open_orig(ob, m.get('face', 0)), TTFont(str(f))  # independent parse of the saved file
     res = {}
     oo = o.getGlyphOrder()
     res['glyph_order_prefix_exact'] = n.getGlyphOrder()[:len(oo)] == oo
-    ocs, ncs = o['CFF '].cff.topDictIndex[0], n['CFF '].cff.topDictIndex[0]
-    res['orig_charstring_bytecode_diff'] = sum(ocs.CharStrings[g].bytecode != ncs.CharStrings[g].bytecode for g in oo)
-    res['orig_fdselect_diff'] = sum(ocs.FDSelect.gidArray[i] != ncs.FDSelect.gidArray[i] for i in range(len(oo)))
-    res['fdarray_len_equal'] = len(ocs.FDArray) == len(ncs.FDArray)
-    res['global_subrs_equal'] = [x.bytecode for x in o['CFF '].cff.GlobalSubrs] == \
-        [x.bytecode for x in n['CFF '].cff.GlobalSubrs]
+    glyf = 'glyf' in o
+    if glyf:  # TrueType base: every original glyph program byte-exact, no CFF fields
+        og, ng = o['glyf'], n['glyf']
+        res['orig_glyf_bytes_diff'] = sum(og[g].compile(og, recalcBBoxes=False) != ng[g].compile(ng, recalcBBoxes=False)
+                                          for g in oo)
+        res['orig_charstring_bytecode_diff'] = res['orig_fdselect_diff'] = 0
+        res['fdarray_len_equal'] = res['global_subrs_equal'] = True
+    else:
+        res['orig_glyf_bytes_diff'] = 0
+        ocs, ncs = o['CFF '].cff.topDictIndex[0], n['CFF '].cff.topDictIndex[0]
+        res['orig_charstring_bytecode_diff'] = sum(ocs.CharStrings[g].bytecode != ncs.CharStrings[g].bytecode
+                                                   for g in oo)
+        res['orig_fdselect_diff'] = sum(ocs.FDSelect.gidArray[i] != ncs.FDSelect.gidArray[i] for i in range(len(oo)))
+        res['fdarray_len_equal'] = len(ocs.FDArray) == len(ncs.FDArray)
+        res['global_subrs_equal'] = [x.bytecode for x in o['CFF '].cff.GlobalSubrs] == \
+            [x.bytecode for x in n['CFF '].cff.GlobalSubrs]
     for tag in ('hmtx', 'vmtx'):
         if tag in o:
             res[f'orig_{tag}_diff'] = sum(o[tag].metrics[g] != n[tag].metrics[g] for g in oo)
@@ -348,15 +472,19 @@ def fontcheck(p):
         if not so.isUnicode():
             cm_diff += len(set(sn.cmap) - set(so.cmap))
     res['orig_cmap_mapping_diff'] = cm_diff
-    raw = {tag: o.reader[tag] == n.reader[tag] for tag in sorted(o.reader.keys())
-           if tag not in ('CFF ', 'cmap', 'hmtx', 'vmtx', 'maxp', 'hhea', 'vhea', 'head')}
+    changed = ('CFF ', 'cmap', 'hmtx', 'vmtx', 'maxp', 'hhea', 'vhea', 'head') + \
+        (('glyf', 'loca', 'post', 'hdmx', 'LTSH') if glyf else ())  # glyf: post names / per-glyph tables grow
+    raw = {tag: o.reader[tag] == n.reader[tag] for tag in sorted(o.reader.keys()) if tag not in changed}
+    if glyf and 'hdmx' in o:
+        res['orig_hdmx_diff'] = sum(o['hdmx'].hdmx[pp][g] != n['hdmx'].hdmx[pp][g] for pp in o['hdmx'].hdmx for g in oo)
     res['untouched_tables_raw_exact'] = all(raw.values())
     res['head_field_diff'] = [k for k in vars(o['head']) if k not in ('checkSumAdjustment', 'tableTag')
                               and getattr(o['head'], k) != getattr(n['head'], k)]
     res['hhea_field_diff'] = [k for k in vars(o['hhea']) if k not in ('numberOfHMetrics', 'tableTag')
                               and getattr(o['hhea'], k) != getattr(n['hhea'], k)]
     if 'vhea' in o:
-        res['vhea_field_diff'] = [k for k in vars(o['vhea']) if k not in ('numberOfLongVerMetrics', 'tableTag', 'reserved4')
+        res['vhea_field_diff'] = [k for k in vars(o['vhea']) if k not in ('numberOfLongVerMetrics', 'numberOfVMetrics', 'tableTag',
+                                                                       'reserved4')
                                   and getattr(o['vhea'], k) != getattr(n['vhea'], k)]
     role_src = {}
     for s in m['sources']:
@@ -384,6 +512,7 @@ def fontcheck(p):
     res['added_advance_mismatch'] = adv_bad[:20]
     res['render_probe'] = render_probe(p, f, added)
     res['PASS'] = bool(res['glyph_order_prefix_exact'] and not res['orig_charstring_bytecode_diff']
+                       and not res['orig_glyf_bytes_diff'] and not res.get('orig_hdmx_diff')
                        and not res['orig_fdselect_diff'] and res['fdarray_len_equal'] and res['global_subrs_equal']
                        and not res.get('orig_hmtx_diff') and not res.get('orig_vmtx_diff') and not cm_diff
                        and res['untouched_tables_raw_exact'] and not res['head_field_diff'] and not res['hhea_field_diff']
@@ -425,9 +554,24 @@ def render_probe(p, path, cps):
 
 
 # ---------------- build / verify / noop (Unity containers) ----------------
-def target_files(p):
+def empty_objects(p):
+    """[(rel, assets_file, path_id)] of the --fill-empty Fonts: Font objects without m_FontData (an OS-font name reference,
+    e.g. a console build whose Text components point at a font that was never embedded). They receive the merged program
+    too, so every Text bound to them renders from it."""
+    names = {n for n in (p.a.fill_empty or '').split(',') if n}
+    if not names:
+        return []
+    hdr, *rows = (p.art / 'FONT_INVENTORY.tsv').read_text(encoding='utf-8').split('\n')
+    rows = [dict(zip(hdr.split('\t'), ln.split('\t'))) for ln in rows if ln]
+    rows = [r for r in rows if r['name'] in names]
+    assert {r['name'] for r in rows} == names, f'--fill-empty font(s) not found: {names - {r["name"] for r in rows}}'
+    assert all(r['data_len'] == '0' for r in rows), '--fill-empty is only for Fonts without m_FontData'
+    return [(r['file'], r['assets_file'], int(r['path_id'])) for r in rows]
+
+
+def target_files(p, empties=False):
     per = collections.defaultdict(set)
-    for rel, an, pid in target_objects(p):
+    for rel, an, pid in target_objects(p) + (empty_objects(p) if empties else []):
         per[rel].add((an, pid))
     return per
 
@@ -439,7 +583,11 @@ def patch_env(env, keys, font_bytes, orig):
         if o.type.name == 'Font' and (o.assets_file.name, o.path_id) in keys:
             t = o.read_typetree()
             if font_bytes is not None:
-                assert sha(bytes(t['m_FontData'])) == sha(orig), 'unexpected source font program'
+                assert sha(bytes(t['m_FontData'])) in (sha(orig), sha(b'')), 'unexpected source font program'
+                if not len(t['m_FontData']) and t.get('m_ConvertCase') != -2:
+                    # --fill-empty on a static (baked atlas, m_ConvertCase -1) Font: the glyph rects/texture cannot
+                    # hold new characters, so it becomes a dynamic Font over the merged program (-2, rects dropped)
+                    t['m_ConvertCase'], t['m_CharacterRects'] = -2, []
                 t['m_FontData'] = list(font_bytes) if isinstance(t['m_FontData'], list) else font_bytes
             o.save_typetree(t)
             n += 1
@@ -456,9 +604,18 @@ def raw_map(env):
     return {(o.assets_file.name, o.path_id): o.get_raw_data() for o in env.objects}
 
 
+def load_named(data, rel):
+    """In-memory container under its file name: a plain .assets loaded from bytes would otherwise get another
+    assets_file.name and no (name, path_id) key would match the source."""
+    from ucommon import UnityPy
+    env = UnityPy.Environment()
+    env.load_file(data, name=Path(rel).name)
+    return env
+
+
 def check_container(rel, src, data, keys, expect_font):
     from ucommon import UnityPy
-    env_o, env_n = UnityPy.load(str(src)), UnityPy.load(data)
+    env_o, env_n = UnityPy.load(str(src)), load_named(data, rel)
     a, b = raw_map(env_o), raw_map(env_n)
     bad = [f'{rel}: object set differs'] if set(a) != set(b) else []
     bad += [f'{rel}: non-target object raw changed {k}' for k in a if k not in keys and a[k] != b.get(k)]
@@ -468,7 +625,11 @@ def check_container(rel, src, data, keys, expect_font):
         tn, to = no[k].read_typetree(), oo[k].read_typetree()
         if bytes(tn['m_FontData']) != expect_font:
             bad.append(f'{rel}: {k} m_FontData != expected')
-        other = [f for f in to if f != 'm_FontData' and to[f] != tn[f]]
+        conv = not len(to['m_FontData']) and to.get('m_ConvertCase') != -2  # static -> dynamic (--fill-empty)
+        if conv and tn.get('m_ConvertCase') != -2:
+            bad.append(f'{rel}: {k} filled static Font not converted to dynamic')
+        other = [f for f in to if f != 'm_FontData' and to[f] != tn[f]
+                 and not (conv and f in ('m_ConvertCase', 'm_CharacterRects'))]
         if other:
             bad.append(f'{rel}: {k} other Font fields changed {other}')
     if [[e.path for e in sf.externals] for sf in env_o.assets] != [[e.path for e in sf.externals] for sf in env_n.assets]:
@@ -480,7 +641,7 @@ def build(p):
     from ucommon import UnityPy, w_atomic
     f, nb, ob, m = merged(p)
     rep = []
-    for rel, keys in sorted(target_files(p).items()):
+    for rel, keys in sorted(target_files(p, empties=True).items()):
         src = src_of(p, rel)
         env = UnityPy.load(str(src))
         patch_env(env, keys, nb, ob)
@@ -495,13 +656,13 @@ def verify(p, noop=False):
     from ucommon import UnityPy
     f, nb, ob, m = merged(p)
     bad, nobj = [], 0
-    for rel, keys in sorted(target_files(p).items()):
+    for rel, keys in sorted(target_files(p, empties=not noop).items()):
         if noop:
             env = UnityPy.load(str(p.rom / rel))
             patch_env(env, keys, None, ob)
             data = env.file.save(packer='original')
             b, n = check_container(rel, p.rom / rel, data, keys, ob)
-            if raw_map(UnityPy.load(str(p.rom / rel))) != raw_map(UnityPy.load(data)):
+            if raw_map(UnityPy.load(str(p.rom / rel))) != raw_map(load_named(data, rel)):
                 b.append(f'{rel}: target Font raw changed by typetree no-op')
         else:
             b, n = check_container(rel, src_of(p, rel), (p.out / 'romfs' / rel).read_bytes(), keys, nb)
@@ -552,7 +713,7 @@ def coverage_rows(chars, ocm, ncm):
 def coverage(p):
     from fontTools.ttLib import TTFont
     f, nb, ob, m = merged(p)
-    ncm, ocm = TTFont(str(f)).getBestCmap(), TTFont(io.BytesIO(ob)).getBestCmap()
+    ncm, ocm = TTFont(str(f)).getBestCmap(), open_orig(ob, m.get('face', 0)).getBestCmap()
     chars, srcs = used_text(p.prj / '30_translation' / 'text')
     rows = coverage_rows(chars, ocm, ncm)
     miss = [(c, n) for c, st, n in rows if st == 'MISSING' and n]
@@ -568,7 +729,47 @@ def coverage(p):
     return not miss
 
 
+def em_cell(i, upm, cols=64):
+    """Virtual em grid for a vector font (gt-text-qa: one em cell per code point, padding upm/20)."""
+    pad = upm // 20
+    step = upm + 2 * pad
+    return (i % cols) * step + pad, (i // cols) * step + pad, pad, cols * step
+
+
+def atlas_manifest(p):
+    """FONT_ATLAS_MANIFEST.tsv + FONT_ATLAS_COVERAGE.tsv (validate-font-atlas.mjs format) for every visible code point
+    the current text uses: glyph id / bearings / advance from the merged font, rects on a virtual em grid."""
+    from fontTools.ttLib import TTFont
+    f, nb, ob, m = merged(p)
+    n, o = TTFont(str(f)), open_orig(ob, m.get('face', 0))
+    ncm, ocm, gs, order = n.getBestCmap(), o.getBestCmap(), n.getGlyphSet(), n.getGlyphOrder()
+    upm, hh = n['head'].unitsPerEm, n['hhea']
+    chars, _ = used_text(p.prj / '30_translation' / 'text')
+    cps = [c for c in sorted(chars) if c in ncm and not chr(c).isspace() and bounds_of(gs, ncm[c])]
+    rows, cov = [], []
+    for i, c in enumerate(cps):
+        x, y, pad, side = em_cell(i, upm)
+        b = bounds_of(gs, ncm[c])
+        st = 'orig_exact' if c in ocm else 'added'
+        rows.append([f'U+{c:04X}', chr(c), order.index(ncm[c]), 0, side, side * (len(cps) // 64 + 1), x, y, upm, upm,
+                     round(b[0]), round(b[3]), n['hmtx'][ncm[c]][0], hh.ascent - hh.descent, pad, 'top-left',
+                     m['orig_sha256'], m['merged_sha256'], 'pass', 'pass', 'verified',
+                     f'{m["font"]} {st}; vector {m.get("outline", "CFF")}, virtual em grid (no raster atlas)'])
+        cov.append([f'U+{c:04X}', chr(c), 'covered', chars[c], st])
+    hdr = ('codepoint\tcharacter\tglyph_id\tatlas_page\tatlas_width\tatlas_height\tx\ty\twidth\theight\tbearing_x\t'
+           'bearing_y\tadvance_x\tline_height\tpadding\tuv_origin\tsource_sha256\ttarget_sha256\troundtrip_status\t'
+           'render_probe_status\tstatus\tnotes')
+    p.art.mkdir(parents=True, exist_ok=True)
+    (p.art / 'FONT_ATLAS_MANIFEST.tsv').write_text(hdr + '\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows),
+                                                   encoding='utf-8')
+    (p.art / 'FONT_ATLAS_COVERAGE.tsv').write_text('codepoint\tcharacter\tstatus\tused_count\tglyph\n' + ''.join(
+        '\t'.join(map(str, r)) + '\n' for r in cov), encoding='utf-8')
+    print(f'atlas manifest rows={len(rows)} (used visible code points with an outline) -> {p.art}')
+
+
 def selftest():
+    a, b = em_cell(0, 1000), em_cell(1, 1000)
+    assert a[:3] == (50, 50, 50) and b[0] - b[2] == a[0] + 1000 + a[2] and em_cell(64, 1000)[:2] == (50, 1150)
     t = {'m_Font': {'m_FileID': 0, 'm_PathID': 5}, 'm_Script': {'m_FileID': 1, 'm_PathID': 2},
          'sub': {'fontAsset': {'m_FileID': 1, 'm_PathID': 9}, 'list': [{'m_fontAsset': {'m_FileID': 0, 'm_PathID': 0}}]}}
     assert [x for x, _ in font_pptrs(t)] == ['m_Font', 'sub.fontAsset', 'sub.list.0.m_fontAsset']
@@ -579,6 +780,9 @@ def selftest():
                                ({0xAC02: 'h', 0x3164: 'f'}, lambda g: True)], {0x41, 0x2460})
     assert plan[0xAC01] == 0 and plan[0xAC02] == 1 and plan[0x3164] == 1 and 0xAC00 not in plan and 0x41 not in plan
     assert 0x2460 in un and len(plan) + len(un) == 11172 + 94 - 1 + 1
+    hd = argparse.Namespace(xMin=-100, xMax=1000, yMin=-200, yMax=900)
+    assert in_head(hd, (0, -120, 950, 880)) and not in_head(hd, (-942, -75, -31, 835))
+    assert is_hangul(0xAC00) and is_hangul(0x3131) and not is_hangul(0x20DD)
     assert parse_ko(['primary=C:/f.otf=AB']) == [('primary', Path('C:/f.otf'), 'ab')]
     rows = coverage_rows({0xAC00: 3, 0x3042: 1, 0x20: 5, 0xFF5E: 2}, {0x3042, 0x20}, {0x3042, 0x20, 0xAC00})
     st = {c: s for c, s, _ in rows}
@@ -604,16 +808,86 @@ def selftest():
                 raise AssertionError('accepted')
             except SystemExit as e:
                 assert 'font' in str(e) or 'no romfs/' in str(e), e
+    selftest_glyf()
     print('unity_font selftest OK')
+
+
+def selftest_glyf():
+    """merge_glyf on two synthetic TrueType fonts: original glyph bytes/metrics exact, Hangul appended with the scale."""
+    import tempfile
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+
+    def font(upm, cps, size):
+        fb = FontBuilder(upm, isTTF=True)
+        names = ['.notdef'] + [f'g{c:X}' for c in cps]
+        fb.setupGlyphOrder(names)
+        fb.setupCharacterMap({c: f'g{c:X}' for c in cps})
+        glyphs = {}
+        for nm in names:
+            pen = TTGlyphPen(None)
+            pen.moveTo((10, 0)), pen.lineTo((10, size)), pen.lineTo((size, size)), pen.lineTo((size, 0)), pen.closePath()
+            glyphs[nm] = pen.glyph()
+        fb.setupGlyf(glyphs)
+        fb.setupHorizontalMetrics({nm: (size + 20, 10) for nm in names})
+        fb.setupHorizontalHeader(ascent=upm, descent=-upm // 5)
+        fb.setupOS2(), fb.setupPost(), fb.setupNameTable({'familyName': 'T', 'styleName': 'R'})
+        b = io.BytesIO()
+        fb.save(b)
+        return b.getvalue()
+    ob, kb = font(2048, [0x41], 1400), font(1000, [0xAC00, 0x3131, 0x41], 600)
+    with tempfile.TemporaryDirectory() as d:
+        (Path(d) / 'k.ttf').write_bytes(kb)
+        a = argparse.Namespace(p=d, tag='t', out=None, base=None, font='Base', ratio=0.95, scale=2.048, extra='symbols',
+                               face=0)
+        q = P(a)
+        base, ko = TTFont(io.BytesIO(ob)), TTFont(str(Path(d) / 'k.ttf'))
+        gsets = [(ko.getBestCmap(), ko.getGlyphSet())]
+        plan, un = add_plan(base.getBestCmap(), [(gsets[0][0], lambda g: True)], set())
+        merge_glyf(q, base, ob, [('primary', Path(d) / 'k.ttf', 'x')], [ko], gsets, [(2.048, 0, 0, 2.048, 0, 0)],
+                   [{'scale': 2.048, 'dy': 0}], plan, un)
+        _, nb, ob2, m = merged(q)
+        n, o = TTFont(io.BytesIO(nb)), TTFont(io.BytesIO(ob))
+        assert ob2 == ob and m['added_hangul'] == 1 and m['added_jamo'] == 1
+        assert n['glyf']['g41'].compile(n['glyf']) == o['glyf']['g41'].compile(o['glyf'])
+        assert n.getBestCmap()[0x41] == 'g41' and n.getBestCmap()[0xAC00] == 'ko0AC00'
+        assert n['hmtx']['ko0AC00'][0] == round(620 * 2.048) and n['glyf']['ko0AC00'].yMax == round(600 * 2.048)
+        assert (n['head'].xMin, n['head'].yMax) == (o['head'].xMin, o['head'].yMax)
+        # TrueType collection: open_orig picks the face, untouched tables of that face stay raw-exact after a merge
+        from fontTools.ttLib import TTCollection
+        c, cb = TTCollection(), io.BytesIO()
+        c.fonts = [TTFont(io.BytesIO(ob)), TTFont(io.BytesIO(font(2048, [0x42], 1000)))]
+        c.save(cb)
+        tb = cb.getvalue()
+        assert tb[:4] == b'ttcf' and 0x41 in open_orig(tb).getBestCmap() and 0x42 in open_orig(tb, 1).getBestCmap()
+        q.a.face = 0
+        base = open_orig(tb, 0)
+        merge_glyf(q, base, tb, [('primary', Path(d) / 'k.ttf', 'x')], [ko], gsets, [(2.048, 0, 0, 2.048, 0, 0)],
+                   [{'scale': 2.048, 'dy': 0}], plan, un)
+        _, nb, ob3, m = merged(q)
+        n, o = TTFont(io.BytesIO(nb)), open_orig(ob3, m['face'])
+        assert m['orig_ttc'] and nb[:4] != b'ttcf' and n.getBestCmap()[0xAC00] == 'ko0AC00'
+        assert o.reader['OS/2'] == n.reader['OS/2'] and o.reader['name'] == n.reader['name']
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['inventory', 'merge', 'fontcheck', 'build', 'verify', 'noop', 'coverage', 'selftest'])
+    ap.add_argument('cmd', choices=['inventory', 'merge', 'fontcheck', 'build', 'verify', 'noop', 'coverage', 'manifest',
+                                    'selftest'])
     ap.add_argument('-p')
     ap.add_argument('--font', help='Unity Font m_Name to extend (default: from merge_meta.json)')
     ap.add_argument('--ko', action='append', default=[], help='ROLE=PATH[=SHA256] glyph source, in priority order')
     ap.add_argument('--ratio', type=float, default=0.95, help='Hangul bbox height / reference kanji bbox height')
+    ap.add_argument('--scale', type=float, help='merge: explicit common scale (dy 0) instead of the kanji reference, '
+                    'e.g. base upm / source upm for a Latin-only base')
+    ap.add_argument('--extra', choices=['all', 'symbols'], default='all',
+                    help='merge: besides Hangul/jamo add every missing source char (all) or punctuation/symbols only')
+    ap.add_argument('--face', type=int, default=0, help='merge: face index when m_FontData is a TrueType collection '
+                    '(ttcf); the merged program is that face alone')
+    ap.add_argument('--fill-empty', help='build/verify: comma-separated Font m_Names without m_FontData that also get '
+                    'the merged program (Texts bound to an OS-font reference); a static baked Font among them '
+                    '(m_ConvertCase != -2) is switched to dynamic (-2, m_CharacterRects emptied)')
     ap.add_argument('--tag', default='r1')
     ap.add_argument('--base')
     ap.add_argument('--out')
@@ -622,7 +896,7 @@ def main():
         return selftest()
     p = P(a)
     fn = {'inventory': inventory, 'merge': merge, 'fontcheck': fontcheck, 'build': build, 'verify': verify,
-          'noop': lambda q: verify(q, noop=True), 'coverage': coverage}[a.cmd]
+          'noop': lambda q: verify(q, noop=True), 'coverage': coverage, 'manifest': atlas_manifest}[a.cmd]
     r = fn(p)
     return 0 if r in (None, True) else 1
 

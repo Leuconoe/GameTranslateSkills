@@ -3,6 +3,7 @@
   python -I -X utf8 unity_image.py <cmd> -p <_work/TID> [--round r1] [--base DIR] [--out DIR] [args]
     list <fk> [regex]          texture ids of one container (fk = alias from the config or a romfs-relative path)
     dump <fk> <regex>          decoded PNGs of matching textures -> 90_tools/work/image_<round>/dump/
+    sprites <fk> [regex]       SpriteAtlas packed-sprite boxes (render-data map, top-down) -> sprites_<fk>.tsv + crops
     comps <tex_id> [min_h]     annotated alpha-component map of one texture -> 90_tools/work/image_<round>/comps/
     locate                     secondary title: template-match every primary box into this title -> LOCATE_<TID>.tsv
     render [--skip-missing]    typeset all status=typeset* rows -> image_translation/typeset_<round>/<TID>/ (+compare/);
@@ -25,14 +26,24 @@ Config `30_translation/image_translation/image_config.json` (all keys optional):
 tex_id = <fk>|<assets_file>|<base name>|<w>x<h>[#n]  (base name = sactx prefix and -hash suffix stripped)
 Spec columns: key status mode tex_id box also tex_id_p2 ja ko font fill bands tbox size sx thr align notes [ref scale]
   [dilate] (badge/page: erase-mask growth in px, default 1; raise it for a surviving glow/anti-aliased rim)
+  [erase] (badge: `inpaint` always inpaints the mask; default flat plate fill when the plate is uniform. Use it on
+  gradient/textured plates such as parchment, where one flat colour leaves glyph-shaped patches; `row` fills each masked
+  pixel with the median of its row's plate pixels, for horizontally striped/scanline plates where inpaint leaves blotches;
+  `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip))
   status typeset (primary box + `also` copies; secondary uses `tex_id_p2` via LOCATE), typeset_p1 (primary only),
   typeset_p2 (secondary only, explicit box); other statuses are inventory only.
-  mode sticker|rect|badge|page (erase + typeset `ko`), logo (`ko` = PNG fitted to the box content alpha bbox),
+  mode sticker|rect|badge|page (erase + typeset `ko`), logo (`ko` = PNG fitted to the box content alpha bbox;
+  `scale` = contain keeps the aspect: one uniform scale inside that bbox, centred),
   patch (`ko` = PNG of exactly the box size replacing the box, e.g. an imagegen edit of an opaque crop),
   recomp (logo baked into opaque art: `ref` = the JP logo RGBA, `ko` = the KO logo on the same canvas; the JP logo is
-  fitted inside the box (`scale` = min,max of the fit-to-box scale, default 0.3,1.0), un-composited and replaced).
+  fitted inside the box (`scale` = min,max of the fit-to-box scale, default 0.3,1.0), un-composited and replaced;
+  recomp `thr` = JP alpha 0-255 above which pixels are inpainted, default 153, `dilate` = growth px, default 1 -
+  lower thr / raise dilate when the baked logo is another render than `ref` and its rim/shadow leaves a ghost).
 Format, size and m_PlatformBlob are kept: payload is patched in place (deswizzle -> re-encode only blocks holding
 edited pixels -> swizzle). No object, key or file is added.
+Loose serialized files (`sharedassetsN.assets` + sibling `.resS`, not a bundle): the payload is spliced into the external
+.resS (looked up next to the loaded file, then in romfs_original when a --base overlay holds only the .assets); build
+writes that .resS and re-emits the .assets only when its own bytes changed; verify checks the .resS outside target ranges.
 """
 import argparse
 import collections
@@ -51,6 +62,11 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 LOC_GATE = 0.90
 BLOCK_BYTES = 16  # UnityPy TEXTURE_FORMAT_BLOCK_SIZE_MAP blocks are 16 bytes (ASTC/BC7 4x4.., RGBA32 4x1)
+
+
+def block_bytes(bw, bh):
+    """bytes per storage block: 16 for the UnityPy map entries, 4 for an unswizzled RGBA32 pixel (fmt_info 1x1)"""
+    return 4 if (bw, bh) == (1, 1) else BLOCK_BYTES
 C = {}  # run context: P TID IT WORK OUT TS ART SRC SPEC FILES FONTS primary prim_root round
 
 
@@ -94,11 +110,27 @@ def rel_of(fk):
     return C['FILES'].get(fk, fk)
 
 
+LOOSE_DIRS = {}  # id(env) -> dirs searched for a loose serialized file's external .resS (own dir first)
+LOOSE_BUF = {}  # resolved loose .resS path -> bytearray holding the spliced payloads of this run
+
+
 def load(fk, base=None, src=None):
     rel = rel_of(fk)
     p = os.path.join(base, 'romfs', rel) if base and os.path.exists(os.path.join(base, 'romfs', rel)) \
         else os.path.join(src or C['SRC'], rel)
-    return UnityPy.load(p), p
+    env = UnityPy.load(p)
+    # a text/font overlay holds the .assets without its .resS: fall back to the clean source directory
+    LOOSE_DIRS[id(env)] = [os.path.dirname(p), os.path.dirname(os.path.join(src or C['SRC'], rel))]
+    return env, p
+
+
+def loose_res(env, name):
+    """path of the external .resS next to a loose serialized file (not inside a bundle), else None"""
+    for d in LOOSE_DIRS.get(id(env)) or [getattr(env, 'path', '') or '']:
+        fp = os.path.join(d, name)
+        if os.path.isfile(fp):
+            return fp
+    return None
 
 
 def textures(env, fk):
@@ -116,7 +148,15 @@ def textures(env, fk):
 
 
 def decode(d):
-    return np.asarray(d.image.convert('RGBA')).copy()
+    try:
+        return np.asarray(d.image.convert('RGBA')).copy()
+    except FileNotFoundError:  # loose .assets from an overlay dir without its .resS: read it via LOOSE_DIRS
+        from UnityPy.export.Texture2DConverter import parse_image_data
+        env = d.object_reader.assets_file.environment
+        raw = get_raw(env, None, d)[0]
+        im = parse_image_data(raw, d.m_Width, d.m_Height, d.m_TextureFormat, d.object_reader.version,
+                              d.object_reader.platform, d.m_PlatformBlob)
+        return np.asarray(im.convert('RGBA')).copy()
 
 
 # ---------------- spec ----------------
@@ -189,6 +229,47 @@ def comps(tid, min_h=10):
     with open(fn + '.tsv', 'w', encoding='utf-8', newline='\n') as h:
         h.write('id\tx\ty\tw\th\n' + ''.join('\t'.join(map(str, r)) + '\n' for r in rows))
     print(fn + '.png', len(rows))
+
+
+def sprites(fk, rx='.'):
+    """packed sprites of every SpriteAtlas in the container -> 90_tools/work/image_<round>/sprites_<fk>.tsv
+    (tex_id, sprite, box = x,y,w,h in decoded top-down texture pixels from the atlas render-data map, rotation)
+    + one PNG crop per sprite under sprites/<atlas>/ for review. Rotated/tight-packed sprites are listed, not cropped."""
+    env, _ = load(fk)
+    byid = {(o.assets_file.name, o.path_id): k for k, (o, d) in textures(env, fk).items()}
+    imgs = {}
+    od = os.path.join(C['WORK'], 'sprites')
+    rows = ['tex_id\tsprite\tbox\trotation\tpacking']
+    for o in env.objects:
+        if o.type.name != 'SpriteAtlas':
+            continue
+        at = o.read()
+        names = {}
+        for pp in at.m_PackedSprites:
+            s = pp.read()
+            names[str(s.m_RenderDataKey)] = s.m_Name
+        for k, v in at.m_RenderDataMap:
+            nm = names.get(str(k), str(k))
+            if not re.search(rx, nm) or not v.texture:
+                continue
+            tid = byid.get((o.assets_file.name, v.texture.path_id))
+            tex = v.texture.read()
+            r = v.textureRect
+            x, w, h = int(round(r.x)), int(round(r.width)), int(round(r.height))
+            y = tex.m_Height - int(round(r.y)) - h  # render-data rects are bottom-up
+            rot, packing = (v.settingsRaw >> 2) & 0xF, v.settingsRaw & 3
+            rows.append(f'{tid}\t{nm}\t{x},{y},{w},{h}\t{rot}\t{packing}')
+            if rot == 0 and tid:
+                if tid not in imgs:
+                    imgs[tid] = decode(tex)
+                d = os.path.join(od, safe(at.m_Name))
+                os.makedirs(d, exist_ok=True)
+                Image.fromarray(imgs[tid][y:y + h, x:x + w]).save(os.path.join(d, safe(nm) + '.png'))
+    os.makedirs(C['WORK'], exist_ok=True)
+    fn = os.path.join(C['WORK'], f'sprites_{safe(fk)}.tsv')
+    with open(fn, 'w', encoding='utf-8', newline='\n') as h:
+        h.write('\n'.join(rows) + '\n')
+    print('sprites', fk, len(rows) - 1, fn)
 
 
 def dump(fk, rx):
@@ -354,17 +435,23 @@ def halo_final(cand_png, src_png, out_png, glow_on=True):
     Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(out_png)
 
 
-def paste_logo(sub, logo):
-    """replace the box content with the logo (RGBA ndarray) fitted to the alpha bbox of the original content."""
+def paste_logo(sub, logo, contain=False):
+    """replace the box content with the logo (RGBA ndarray) fitted to the alpha bbox of the original content.
+    contain=True (spec `scale` = contain): one uniform scale that fits inside that bbox, centred (no aspect stretch)."""
     al = sub[:, :, 3] > 8
     ys, xs = np.where(al)
     y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
     la = logo[:, :, 3] > 8
     lys, lxs = np.where(la)
     L = Image.fromarray(logo).crop((lxs.min(), lys.min(), lxs.max() + 1, lys.max() + 1))
-    L = L.resize((int(x1 - x0), int(y1 - y0)), Image.LANCZOS)
+    w, h = int(x1 - x0), int(y1 - y0)
+    if contain:
+        s = min(w / L.width, h / L.height)
+        nw, nh = max(1, round(L.width * s)), max(1, round(L.height * s))
+        x0, y0, w, h = x0 + (w - nw) // 2, y0 + (h - nh) // 2, nw, nh
+    L = L.resize((w, h), Image.LANCZOS)
     sub[al] = 0
-    sub[y0:y1, x0:x1] = np.asarray(L)
+    sub[y0:y0 + h, x0:x0 + w] = np.asarray(L)
     return int(al.sum())
 
 
@@ -415,9 +502,12 @@ def fit_logo(rgb, J, smin, smax, steps=41):
     return best[1], best[2], best[3], best[0]
 
 
-def recomp(sub, J, K, smin=0.3, smax=1.0):
+def recomp(sub, J, K, smin=0.3, smax=1.0, unk_a=0.6, grow=1):
     """replace a logo baked into opaque art: fit the JP logo J, un-composite it (background recovered where its alpha
-    is low, inpainted under its opaque core), then composite the KO logo K (same canvas as J) with the same transform."""
+    is low, inpainted under its opaque core), then composite the KO logo K (same canvas as J) with the same transform.
+    unk_a/grow (spec `thr` 0-255 / `dilate` px): pixels with JP alpha > unk_a, grown by `grow` px, are inpainted
+    instead of un-composited - lower/raise them when the baked logo is a different render than `ref` (high core_rmse)
+    and its outline/shadow would otherwise survive as a ghost."""
     ys, xs = np.where((J[:, :, 3] > 8) | (K[:, :, 3] > 8))
     Jc = J[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
     Kc = K[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
@@ -439,11 +529,11 @@ def recomp(sub, J, K, smin=0.3, smax=1.0):
     ck[y0:y1, x0:x1] = tk[sl][:, :, :3]
     a3 = aj[:, :, None]
     bg = np.clip((rgb - a3 * cj) / np.maximum(1 - a3, 1e-3), 0, 255)
-    unk = cv2.dilate((aj > 0.6).astype(np.uint8), np.ones((3, 3), np.uint8))
+    unk = cv2.dilate((aj > unk_a).astype(np.uint8), np.ones((2 * grow + 1, 2 * grow + 1), np.uint8))
     bg = np.where(aj[:, :, None] > 0.004, bg, rgb)
     bg = cv2.inpaint(np.clip(bg, 0, 255).astype(np.uint8), unk, 5, cv2.INPAINT_TELEA).astype(np.float32)
     out = ak[:, :, None] * ck + (1 - ak[:, :, None]) * bg
-    touched = (aj > 0.004) | (ak > 0.004)
+    touched = (aj > 0.004) | (ak > 0.004) | unk.astype(bool)
     sub[:, :, :3] = np.where(touched[:, :, None], np.clip(np.rint(out), 0, 255), sub[:, :, :3]).astype(np.uint8)
     return dict(fill=f's={s:.4f}', bands=f'at={ox},{oy} core_rmse={err ** 0.5:.1f}', cleared=int(unk.sum()))
 
@@ -455,21 +545,32 @@ def badge_mask(sub, bgc, thr, dilate=1):
     return cv2.dilate(m, np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)).astype(bool)
 
 
+def row_fill(sub, mask, bgc):
+    """erase=row: masked pixels take the per-channel median of the unmasked pixels of the same row (scanline/stripe
+    plates keep their stripes; inpaint smears them into blotches). A row with no plate pixel takes bgc."""
+    for yy in range(sub.shape[0]):
+        m = mask[yy]
+        if m.any():
+            keep = sub[yy][~m]
+            sub[yy][m] = (np.median(keep, axis=0) if len(keep) else bgc).astype(np.uint8)
+
+
 def apply_row(a, r, box, it, fonts):
     x, y, w, h = box
     mode = r['mode']
     sub = a[y:y + h, x:x + w]
+    orig_a = sub[:, :, 3].copy()
     if mode == 'recomp':
         J = np.asarray(Image.open(os.path.join(it, r['ref'])).convert('RGBA'))
         K = np.asarray(Image.open(os.path.join(it, r['ko'])).convert('RGBA'))
         if K.shape != J.shape:
             K = np.asarray(Image.fromarray(K).resize((J.shape[1], J.shape[0]), Image.LANCZOS))
         sc = [float(v) for v in (r.get('scale') or '0.3,1.0').split(',')]
-        return recomp(sub, J, K, *sc)
+        return recomp(sub, J, K, *sc, unk_a=int(r.get('thr') or 153) / 255.0, grow=int(r.get('dilate') or 1))
     if mode in ('logo', 'patch'):
         im = np.asarray(Image.open(os.path.join(it, r['ko'])).convert('RGBA'))
         if mode == 'logo':
-            return dict(fill='-', bands='-', cleared=paste_logo(sub, im))
+            return dict(fill='-', bands='-', cleared=paste_logo(sub, im, r.get('scale') == 'contain'))
         assert im.shape[:2] == sub.shape[:2], ('patch size', r['key'], im.shape, sub.shape)
         n = int((sub != im).any(axis=2).sum())
         sub[:] = im
@@ -494,7 +595,12 @@ def apply_row(a, r, box, it, fonts):
         bgc = np.median(bd, axis=0)
         mask = badge_mask(sub, bgc, int(r.get('thr') or 48), int(r.get('dilate') or 1))
         fill, bands = fit_bands(sub, mask)
-        if mode == 'page' or (np.abs(sub.astype(int) - bgc).max(axis=2) < 24)[~mask].mean() > 0.97:
+        if r.get('erase') == 'row':  # horizontally striped plate: each masked pixel = median of its row's plate pixels
+            row_fill(sub, mask, bgc)
+        elif r.get('erase') == 'col':  # horizontal gradient plate: median of the column's plate pixels (incl. alpha)
+            row_fill(sub.transpose(1, 0, 2), mask.T, bgc)
+        elif mode == 'page' or (r.get('erase') != 'inpaint' and not mask.all()
+                              and (np.abs(sub.astype(int) - bgc).max(axis=2) < 24)[~mask].mean() > 0.97):
             sub[mask] = bgc.astype(np.uint8)
         else:
             m8 = mask.astype(np.uint8)
@@ -514,8 +620,14 @@ def apply_row(a, r, box, it, fonts):
     if r.get('tbox'):
         dx, dy, dw, dh = box_of(r['tbox'])
         tb = (x + dx, y + dy, dw, dh)
-    draw_text(a, tb, r['ko'], fonts[r.get('font') or 'NSR-EB'], fill, bands,
+    # translucent lettering (e.g. an inactive label = white at 50% alpha): keep the source's core opacity
+    core = float(np.percentile(orig_a[mask], 95)) if mode in ('sticker', 'rect') and mask.any() else 255.0
+    dst = a if core >= 230 else np.zeros_like(a)
+    draw_text(dst, tb, r['ko'], fonts[r.get('font') or 'NSR-EB'], fill, bands,
               int(r['size']) if r.get('size') else None, r.get('align') or 'center', float(r.get('sx') or 1.0))
+    if dst is not a:
+        dst[:, :, 3] = np.rint(dst[:, :, 3] * (core / 255.0)).astype(np.uint8)
+        a[:] = np.asarray(Image.alpha_composite(Image.fromarray(a), Image.fromarray(dst)))
     return dict(fill='#%02x%02x%02x' % fill, bands=fmt_bands(bands), cleared=int(mask.sum()))
 
 
@@ -586,6 +698,8 @@ def fmt_info(d):
     if sw:
         W, H = TS.get_padded_texture_size(d.m_Width, d.m_Height, bw, bh, gobs)
     else:
+        if fmt == TF.RGBA32:  # unswizzled RGBA32 is stored unpadded (w*h*4): use 1x1 "blocks" of 4 bytes
+            bw = bh = 1
         W, H = -(-d.m_Width // bw) * bw, -(-d.m_Height // bh) * bh
     return fmt, s_fmt, bw, bh, sw, gobs, W, H
 
@@ -595,7 +709,14 @@ def get_raw(env, o, d):
     if sd and sd.path:
         name = sd.path.split('/')[-1]
         f = env.file.files[name] if hasattr(env.file, 'files') and name in env.file.files else None
-        assert f is not None, ('resS not in container', sd.path)
+        if f is None:  # loose .assets with a sibling .resS file
+            fp = loose_res(env, name)
+            assert fp, ('resS not in container nor next to the file', sd.path)
+            buf = LOOSE_BUF.get(fp)
+            if buf is None:
+                with open(fp, 'rb') as h:
+                    buf = h.read()
+            return bytes(buf[sd.offset:sd.offset + sd.size]), ('loose', fp, sd.offset, sd.size, name)
         return bytes(f.bytes[sd.offset:sd.offset + sd.size]), ('resS', name, sd.offset, sd.size)
     return bytes(d.image_data), ('inline',)
 
@@ -610,6 +731,52 @@ def from_linear(lin, info):
     from UnityPy.helpers import TextureSwizzler as TS
     fmt, s_fmt, bw, bh, sw, gobs, W, H = info
     return bytes(TS.swizzle(lin, W, H, bw, bh, gobs)) if sw else bytes(lin)
+
+
+def mip_levels(d, info, n):
+    """[(offset, size, w, h, W, H, gobs)] of every stored mip level of a raw payload of n bytes. One level (m_MipCount
+    <= 1) = the whole payload, as before. A chain is accepted only when the computed level sizes add up to n and, on
+    Switch, equal the level offsets in m_PlatformBlob (u32 from index 4); otherwise the build refuses the texture.
+    Switch level rule: width padded to whole GOBs, GOBs per block halved while the level's block rows still fit."""
+    from UnityPy.helpers import TextureSwizzler as TS
+    fmt, s_fmt, bw, bh, sw, gobs, W, H = info
+    mips = int(getattr(d, 'm_MipCount', 1) or 1)
+    if mips <= 1:
+        return [(0, n, d.m_Width, d.m_Height, W, H, gobs)]
+    nb, out, off = block_bytes(bw, bh), [], 0
+    for k in range(mips):
+        lw, lh = max(1, d.m_Width >> k), max(1, d.m_Height >> k)
+        by = -(-lh // bh)
+        if sw:
+            g = gobs
+            while g > 1 and by <= 8 * (g // 2):
+                g //= 2
+            LW, LH = TS.get_padded_texture_size(lw, lh, bw, bh, g)
+        else:
+            g, LW, LH = 0, -(-lw // bw) * bw, by * bh
+        size = (LW // bw) * (LH // bh) * nb
+        out.append((off, size, lw, lh, LW, LH, g))
+        off += size
+    assert off == n, f'mip chain layout unproven: computed {off} bytes, payload {n}'
+    blob = bytes(d.m_PlatformBlob or b'')
+    if sw and len(blob) >= 16 + 4 * mips:
+        offs = [int.from_bytes(blob[16 + 4 * k:20 + 4 * k], 'little') for k in range(mips)]
+        assert offs == [x[0] for x in out], f'mip offsets {offs} != computed {[x[0] for x in out]}'
+    return out
+
+
+def mip_tail(new_img, info, levels):
+    """levels 1.. re-derived from the edited level-0 image (premultiplied box downscale), encoded and swizzled"""
+    fmt, s_fmt, bw, bh, sw, gobs, W, H = info
+    pm = Image.fromarray(np.ascontiguousarray(new_img), 'RGBA').convert('RGBa')
+    out = bytearray()
+    for _, size, lw, lh, LW, LH, g in levels[1:]:
+        im = np.asarray(pm.resize((lw, lh), Image.BOX).convert('RGBA'))
+        B = np.pad(im[::-1], ((0, LH - lh), (0, LW - lw), (0, 0)), mode='constant')
+        lvl = from_linear(bytearray(encode_crop(B, s_fmt)), (fmt, s_fmt, bw, bh, sw, g, LW, LH))
+        assert len(lvl) == size, (len(lvl), size)
+        out += lvl
+    return bytes(out)
 
 
 def encode_crop(rgba, s_fmt):
@@ -631,7 +798,7 @@ def splice(lin, orig_img, new_img, info, enc=encode_crop):
     storage is bottom-up, padded to W x H (padding never counts as an edit)."""
     fmt, s_fmt, bw, bh, sw, gobs, W, H = info
     h, w = orig_img.shape[:2]
-    nb = BLOCK_BYTES
+    nb = block_bytes(bw, bh)
 
     def prep(im):
         return np.pad(im[::-1], ((0, H - h), (0, W - w), (0, 0)), mode='constant')
@@ -655,7 +822,14 @@ def splice(lin, orig_img, new_img, info, enc=encode_crop):
 
 def put_raw(env, o, d, where, new_raw):
     from UnityPy.streams import EndianBinaryReader
-    if where[0] == 'resS':
+    if where[0] == 'loose':
+        _, fp, off, size, _name = where
+        assert len(new_raw) == size
+        if fp not in LOOSE_BUF:
+            with open(fp, 'rb') as h:
+                LOOSE_BUF[fp] = bytearray(h.read())
+        LOOSE_BUF[fp][off:off + size] = new_raw
+    elif where[0] == 'resS':
         _, name, off, size = where
         assert len(new_raw) == size
         old = env.file.files[name]
@@ -693,8 +867,9 @@ def build(base=None, out=None):
             info = fmt_info(d)
             raw, where = get_raw(env, o, d)
             new = np.asarray(Image.open(png).convert('RGBA'))
-            nlin, ch = splice(to_linear(raw, info), decode(d), new, info)
-            nraw = from_linear(nlin, info)
+            lv = mip_levels(d, info, len(raw))  # level 0 is spliced; lower levels are re-derived from it
+            nlin, ch = splice(to_linear(raw[:lv[0][1]], info), decode(d), new, info)
+            nraw = from_linear(nlin, info) + (mip_tail(new, info, lv) if len(lv) > 1 else b'')
             assert len(nraw) == len(raw)
             put_raw(env, o, d, where, nraw)
             rep.append(f'{tid}\t{where[0]}\tblocks={len(ch)}\traw_sha_old={sha(raw)[:16]}\traw_sha_new={sha(nraw)[:16]}')
@@ -702,11 +877,24 @@ def build(base=None, out=None):
         data = env.file.save(packer='original')
         dst = os.path.join(out, 'romfs', rel_of(fk))
         os.makedirs(os.path.dirname(dst), exist_ok=True)
-        with open(dst + '.tmp', 'wb') as h:
-            h.write(data)
-        os.replace(dst + '.tmp', dst)
-        rep.append(f'#file {rel_of(fk)}\tsrc={srcp}\tsha256={sha(data)}\tbytes={len(data)}')
-        print(rep[-1], flush=True)
+        with open(srcp, 'rb') as h:
+            same = h.read() == data
+        if not same:  # only payloads in a loose .resS changed -> the serialized file itself is not re-emitted
+            with open(dst + '.tmp', 'wb') as h:
+                h.write(data)
+            os.replace(dst + '.tmp', dst)
+            rep.append(f'#file {rel_of(fk)}\tsrc={srcp}\tsha256={sha(data)}\tbytes={len(data)}')
+            print(rep[-1], flush=True)
+        for fp, buf in sorted(LOOSE_BUF.items()):
+            if os.path.dirname(os.path.abspath(fp)) not in [os.path.abspath(d) for d in LOOSE_DIRS[id(env)]]:
+                continue
+            rdst = os.path.join(os.path.dirname(dst), os.path.basename(fp))
+            with open(rdst + '.tmp', 'wb') as h:
+                h.write(buf)
+            os.replace(rdst + '.tmp', rdst)
+            rep.append(f'#file {os.path.dirname(rel_of(fk))}/{os.path.basename(fp)}\tsrc={fp}\tsha256={sha(bytes(buf))}'
+                       f'\tbytes={len(buf)}')
+            print(rep[-1], flush=True)
     with open(os.path.join(out, 'IMAGE_BUILD_MANIFEST.tsv'), 'w', encoding='utf-8', newline='\n') as h:
         h.write('\n'.join(rep) + '\n')
 
@@ -724,8 +912,10 @@ def verify(base=None, out=None):
     tg = targets()
     bad, stats = [], []
     for fk in sorted({t.split('|')[0] for t in tg}):
-        e0, _ = load(fk, base)
-        e1 = UnityPy.load(os.path.join(out, 'romfs', rel_of(fk)))
+        e0, p0 = load(fk, base)
+        p1 = os.path.join(out, 'romfs', rel_of(fk))
+        e1 = UnityPy.load(p1 if os.path.exists(p1) else p0)  # serialized file not re-emitted: only its .resS changed
+        LOOSE_DIRS[id(e1)] = [os.path.dirname(p1)] + LOOSE_DIRS[id(e0)]
         r0, r1 = raw_objs(e0), raw_objs(e1)
         if set(r0) != set(r1):
             bad.append(f'{fk}: object set differs')
@@ -752,13 +942,34 @@ def verify(base=None, out=None):
                 m[s:e] = False
             if m.any():
                 bad.append(f'{fk}:{k} {int(m.sum())} bytes changed outside target ranges')
+        lallowed = collections.defaultdict(list)  # loose .resS next to the serialized file
+        for tid in tg:
+            if tid.split('|')[0] == fk:
+                w = get_raw(e0, *t0[tid])[1]
+                if w[0] == 'loose':
+                    lallowed[w[4]].append((w[2], w[2] + w[3]))
+        for name, rng in lallowed.items():
+            f0, f1 = loose_res(e0, name), os.path.join(os.path.dirname(p1), name)
+            if not os.path.exists(f1):
+                bad.append(f'{fk}:{name} loose resS not written')
+                continue
+            a = np.fromfile(f0, np.uint8)
+            b = np.fromfile(f1, np.uint8)
+            if a.size != b.size:
+                bad.append(f'{fk}:{name} loose resS size changed')
+                continue
+            m = a != b
+            for s, e in rng:
+                m[s:e] = False
+            if m.any():
+                bad.append(f'{fk}:{name} {int(m.sum())} loose bytes changed outside target ranges')
         for tid, png in tg.items():
             if tid.split('|')[0] != fk:
                 continue
             (o0, d0), (o1, d1) = t0[tid], t1[tid]
             info = fmt_info(d0)
             fmt, s_fmt, bw, bh, sw, gobs, W, H = info
-            nb = BLOCK_BYTES
+            nb = block_bytes(bw, bh)
             l0 = np.frombuffer(bytes(to_linear(get_raw(e0, o0, d0)[0], info)), np.uint8).reshape(-1, nb)
             l1 = np.frombuffer(bytes(to_linear(get_raw(e1, o1, d1)[0], info)), np.uint8).reshape(-1, nb)
             chb = (l0 != l1).any(axis=1)
@@ -807,14 +1018,19 @@ def noop():
                 info = fmt_info(d)
                 raw, where = get_raw(env, o, d)
                 orig = decode(d)
-                nl, ch = splice(to_linear(raw, info), orig, orig.copy(), info)
-                if from_linear(to_linear(raw, info), info) != raw or bytes(nl) != bytes(to_linear(raw, info)) or ch:
+                r0 = raw[:mip_levels(d, info, len(raw))[0][1]]  # codec gate on level 0; lower levels are re-derived
+                nl, ch = splice(to_linear(r0, info), orig, orig.copy(), info)
+                if from_linear(to_linear(r0, info), info) != r0 or bytes(nl) != bytes(to_linear(r0, info)) or ch:
                     bad.append(tid)
                 put_raw(env, o, d, where, raw)
         data = env.file.save(packer='original')
         e0, e1 = UnityPy.load(p), UnityPy.load(data)
-        same_obj = raw_objs(e0) == raw_objs(e1)
+        with open(p, 'rb') as h:  # a loose file re-read from bytes loses its file name: byte identity decides
+            same_obj = h.read() == data or raw_objs(e0) == raw_objs(e1)
         same_res = res_files(e0) == res_files(e1)
+        for fp, buf in LOOSE_BUF.items():
+            with open(fp, 'rb') as h:
+                same_res = same_res and h.read() == bytes(buf)
         if not (same_obj and same_res):
             bad.append(f'{fk}: noop rewrite not raw-identical')
         print(f'noop {fk}: objects={len(raw_objs(e0))} raw_identical={same_obj} resS_identical={same_res}', flush=True)
@@ -832,6 +1048,28 @@ def selftest():
     assert base_name('adv_event_logo_01') == 'adv_event_logo_01'
     b = [((10, 20, 30), 2), ((255, 255, 255), 3)]
     assert parse_bands(fmt_bands(b)) == b and parse_bands('none') == [] and fmt_bands([]) == 'none'
+    st = np.zeros((4, 6, 4), np.uint8)  # erase=row keeps stripes: row 1 is a light stripe, a "glyph" sits on rows 1-2
+    st[:, :] = (20, 20, 20, 255)
+    st[1, :] = (90, 90, 90, 255)
+    mk = np.zeros((4, 6), bool)
+    mk[1:3, 2:4] = True
+    st[mk] = (255, 255, 255, 255)
+    row_fill(st, mk, np.array([0, 0, 0, 255]))
+    assert (st[1, 2] == (90, 90, 90, 255)).all() and (st[2, 3] == (20, 20, 20, 255)).all()
+    # Switch ASTC 4x4 512x256, 10 mips, 8 GOBs/block: level offsets as stored in a real m_PlatformBlob
+    offs = [0, 0x20000, 0x28000, 0x2A000, 0x2A800, 0x2AC00, 0x2AE00, 0x2B000, 0x2B200, 0x2B400]
+    blob = bytes(16) + b''.join(o.to_bytes(4, 'little') for o in offs)
+    dd = argparse.Namespace(m_MipCount=10, m_Width=512, m_Height=256, m_PlatformBlob=blob)
+    lv = mip_levels(dd, (None, None, 4, 4, True, 8, 512, 256), 0x2B600)
+    assert [x[0] for x in lv] == offs and lv[1][6] == 4 and lv[4][6] == 1 and lv[0][1] == 0x20000
+    dd.m_PlatformBlob = bytes(16) + b''.join((o + 16).to_bytes(4, 'little') for o in offs)
+    for bad in (lambda: mip_levels(dd, (None, None, 4, 4, True, 8, 512, 256), 0x2B600),
+                lambda: mip_levels(dd, (None, None, 4, 4, True, 8, 512, 256), 0x2B610)):
+        try:
+            bad()
+            raise SystemExit('selftest: unproven mip layout accepted')
+        except AssertionError:
+            pass
     # several spec files: own headers, read in order, duplicate keys refused
     import tempfile
     with tempfile.TemporaryDirectory() as td:
@@ -851,6 +1089,18 @@ def selftest():
         assert missing_assets(dict(mode='patch', ko='k.png'), td) == []
         assert missing_assets(dict(mode='recomp', ko='k.png', ref='j.png'), td) == ['j.png']
         assert missing_assets(dict(mode='badge', ko='텍스트'), td) == []
+        # loose serialized file: external .resS found next to it (or in the fallback dir), spliced in LOOSE_BUF
+        from types import SimpleNamespace as NS
+        open(os.path.join(td, 'x.assets.resS'), 'wb').write(b'0123456789')
+        env = NS(file=NS(files={}), path=os.path.join(td, 'nowhere'))
+        LOOSE_DIRS[id(env)] = [os.path.join(td, 'nowhere'), td]
+        d = NS(m_StreamData=NS(path='x.assets.resS', offset=4, size=3))
+        raw, where = get_raw(env, None, d)
+        assert raw == b'456' and where[0] == 'loose' and where[4] == 'x.assets.resS', (raw, where)
+        put_raw(env, None, d, where, b'abc')
+        assert get_raw(env, None, d)[0] == b'abc' and bytes(LOOSE_BUF[where[1]]) == b'0123abc789'
+        assert open(os.path.join(td, 'x.assets.resS'), 'rb').read() == b'0123456789'  # source never written
+        LOOSE_BUF.clear()
     # row targets: primary / secondary / title-only rows
     r = dict(key='k', status='typeset', tex_id='u3d|a|T|8x8', box='1,2,3,4', also='u3d|a|T|8x8#2', tex_id_p2='cr|b|T|8x8')
     loc = {'k@u3d|a|T|8x8#2': (5, 6, 3, 4)}
@@ -877,6 +1127,13 @@ def selftest():
     out, ch = splice(lin, orig, new, info, enc=lambda im, f: np.ascontiguousarray(im).tobytes())
     assert ch == [(h - 2, 3)], ch
     assert bytes(out) == new[::-1].tobytes()
+    # unswizzled RGBA32 with a width that is not a multiple of 4: 1x1 blocks of 4 bytes, no padding
+    o5 = np.random.RandomState(2).randint(0, 255, (3, 5, 4)).astype(np.uint8)
+    n5 = o5.copy()
+    n5[0, 4] = (9, 9, 9, 9)
+    out5, ch5 = splice(bytearray(o5[::-1].tobytes()), o5, n5, (None, 'RGBA32', 1, 1, False, 0, 5, 3),
+                       enc=lambda im, f: np.ascontiguousarray(im).tobytes())
+    assert ch5 == [(2, 4)] and bytes(out5) == n5[::-1].tobytes() and len(out5) == 5 * 3 * 4
     # 4x4 block layout with a fake 16-byte "codec" (block = its 16 alpha bytes): one block changed
     info4 = (None, 'ASTC_4x4', 4, 4, False, 0, w, h)
 
@@ -899,6 +1156,10 @@ def selftest():
     lg = np.zeros((8, 8, 4), np.uint8)
     lg[2:6, 2:6] = (200, 0, 0, 255)
     assert paste_logo(cv[2:18, 2:18], lg) == 100 and (cv[5:15, 5:15, 0] == 200).all() and cv[:5].sum() == 0
+    cv = np.zeros((20, 20, 4), np.uint8)
+    cv[5:15, 2:18] = (9, 9, 9, 255)  # 16x10 content, square logo -> 10x10 centred
+    assert paste_logo(cv, lg, True) == 160 and (cv[5:15, 5:15, 0] == 200).all() and cv[:, :5].sum() == 0
+    assert cv[:, 15:].sum() == 0
     # recomp: JP logo baked into a gradient at scale 0.5 -> recovered background outside the core, KO logo pasted
     gy, gx = np.mgrid[0:60, 0:90]
     art = np.dstack([gx * 2, gy * 3, 100 + gx, np.full_like(gx, 255)]).astype(np.uint8)
@@ -919,13 +1180,18 @@ def selftest():
     assert abs(float(info['fill'][2:]) - 0.5) < 0.03, info
     assert (out[:18] == comp[:18]).all() and (out[:, :28] == comp[:, :28]).all()  # untouched outside the logo
     assert out[30, 50, 1] > 150 and out[30, 50, 0] < 80, out[30, 50]  # KO core pasted
+    # recomp unk_a/grow: the semi-transparent rim and a 3 px margin are inpainted instead of un-composited
+    out2 = comp.copy()
+    recomp(out2, J, K, 0.3, 1.0, unk_a=0.3, grow=3)
+    assert (out2[:18] == comp[:18]).all() and (out2[:, :28] == comp[:, :28]).all()
+    assert (out2[22:38, 29:32] != comp[22:38, 29:32]).any() and (out[22:38, 29:32] == comp[22:38, 29:32]).all()
     print('unity_image selftest OK')
     return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('cmd', choices=['list', 'dump', 'comps', 'locate', 'render', 'build', 'verify', 'noop', 'halo',
+    ap.add_argument('cmd', choices=['list', 'dump', 'sprites', 'comps', 'locate', 'render', 'build', 'verify', 'noop', 'halo',
                                     'selftest'])
     ap.add_argument('args', nargs='*')
     ap.add_argument('-p', '--project')
@@ -953,6 +1219,8 @@ def main(argv=None):
                 print(k, d.m_TextureFormat, o.path_id)
     elif a.cmd == 'dump':
         dump(a.args[0], a.args[1] if len(a.args) > 1 else '.')
+    elif a.cmd == 'sprites':
+        sprites(a.args[0], a.args[1] if len(a.args) > 1 else '.')
     elif a.cmd == 'comps':
         comps(a.args[0], int(a.args[1]) if len(a.args) > 1 else 10)
     elif a.cmd == 'locate':

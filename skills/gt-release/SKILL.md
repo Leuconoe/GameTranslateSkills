@@ -127,8 +127,14 @@ description: "Release a QA-verified Korean game patch using the platform adapter
    분할본을 배포하고, 노트에 합치는 방법(7-Zip·반디집으로 `.001` 열기, 또는 조각을 순서대로 바이트 이어 붙이기)을 적는다.
    검증기는 단일 ZIP이 없으면 `RELEASE_PACKAGE.json`의 `distribution`으로 조각을 검증한다. 릴리스 노트 형식은 이 절을 따르고, 예전 타이틀의 노트를
    양식으로 복사하지 않는다(항목이 빠진 구형 노트가 있다).
-   보류 행(`translated_with_held`)이 남아 있으면 주의사항에 "일부 대사 <n>행은 원문 유지"를 적는다. 파일 경로 같은
-   내부 정보는 노트에 쓰지 않고, `HELD_FOR_USER.tsv` 경로는 `HANDOFF.md`에 둔다.
+   **사용자 검수를 마친 보류 번역은 릴리스에 쓴다.** 사용자가 채워 돌려주고 `gt-text-translate` 보류 절의
+   6번(재검수)과 7번(윤문)을 거친 행은 `import-held`로 매니페스트에 넣는다. 그 매니페스트로 릴리스를 빌드한다.
+   예외는 타이틀 `RESUME.md`에 **릴리스 제외**로 표시한 행이다. 이 행은 릴리스용 매니페스트
+   (`translation_manifest.release.tsv`)에서 원문으로 되돌리고, 사용자 전체판 빌드 스크립트(`*_build_user.ps1`/`.bat`)로만
+   반영한다. 릴리스 빌드에 어느 매니페스트를 썼는지(sha256), 넣은 사용자 행 수, 제외한 행 수를 `HANDOFF.md`와
+   빌드 보고에 남긴다.
+   원문으로 남은 행(`translated_with_held`, 릴리스 제외 포함)이 있으면 주의사항에 "일부 대사 <n>행은 원문 유지"를
+   적는다. 파일 경로 같은 내부 정보는 노트에 쓰지 않고, `HELD_FOR_USER.tsv` 경로는 `HANDOFF.md`에 둔다.
    언어 선택 방법은 실제 런타임 시험에서 쓴 방식을 근거로 적는다. 이전의 상세 노트를 대체할 때는
    지우지 말고 `_release/superseded/`로 옮긴다.
 3a. **릴리스 스크린샷**: `_release/screenshots/`에 대표 런타임 캡처 4~6장을 둔다. `50_test` 증거

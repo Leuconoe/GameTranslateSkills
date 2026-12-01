@@ -176,6 +176,8 @@ description: "Text branch translation after text analysis: batch-translate extra
    다른 행과 같은 구조 검사를 거친다. fail-closed: 보류 행·`status=new`·`check_row`와 같은 구조 검사를 통과하지
    못하면 아무것도 병합하지 않는다. `text`가 원문 그대로인 행은 미번역으로 남고 상태는 `translated_with_held`다.
    병합 로그는 `USER_HELD`, 행 notes에 `user_translated`를 남기고 이어서 실주입 검증을 한다.
+   6·7번을 마친 사용자 행은 일반 번역과 똑같이 릴리스에 들어간다(`gt-release`). 단 타이틀 RESUME.md에
+   **릴리스 제외**로 표시한 행은 릴리스용 매니페스트에서 원문으로 두고, 사용자 전체판 빌드에만 반영한다.
 4. 사용자 파일은 형식이 다를 수 있다(헤더·`ja` 열 누락 등). id로 원본에 다시 맞추고, **기계적 정리만**
    한다: 끝 태그(`{rt2}` 등) 복원, 직선 따옴표 → 원문과 같은 「」/『』, 용어집 이름 표기 통일,
    `・`→`·`, 공백 정리. 내용 검수·윤문은 하지 않으며, 남은 구조 오류 행은 행 번호와 원인만 알려 준다.

@@ -18,7 +18,7 @@ description: "Orchestrate a fail-closed Korean game-localization workflow across
   만들거나 다른 타이틀에서 복사해 오지 않는다. 매번 새로 만드는 비용이 가장 큰 토큰 누수였다.
   | 작업 | 공용 도구 |
   |---|---|
-  | imagegen 편집 1회 (Codex → agy 폴백, `--providers`로 순서 지정; 이미지를 못 받은 제공자는 시도 횟수에 넣지 않음) | `npm run image:codex` (`scripts/codex-imagegen.mjs`) |
+  | imagegen 편집 1회 (Codex → agy → Unity AI 폴백, `--providers`로 순서 지정; 이미지를 못 받은 제공자는 시도 횟수에 넣지 않음. agy는 할당량이 작아 로고에 우선 쓰고, Unity AI는 `unity ai consent set` 지출 한도 안에서만 실행) | `npm run image:codex` (`scripts/codex-imagegen.mjs`) |
   | Eden MCP 브로커·호출·입력+캡처·패치 게시 | `scripts/eden/eden_tools.py` `broker` / `call` / `step` / `publish` (eden-mcp venv python으로 실행) |
   | Eden 경로 기록·재생 (재검수 시 탐색 생략) | `eden_tools.py record` / `route` + 타이틀별 `50_test/eden/ROUTE.json` |
   | 릴리스 패키징·검증 | `npm run release:package:nsw` / `release:validate:nsw` |

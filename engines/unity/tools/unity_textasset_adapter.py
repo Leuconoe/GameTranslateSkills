@@ -531,7 +531,7 @@ def inventory(prj):
     for rel in files_of(c):
         env = load_env(rom / rel)
         own = {o.path_id: (si, src) for si, src, o, _ in selected(env, c, rel)}
-        cont = containers(env)
+        cont = containers(env, c.get('_cont'))  # container_files paths too (loose resources.assets), as selected()
         for o in env.objects:
             if o.type.name != 'TextAsset':
                 continue

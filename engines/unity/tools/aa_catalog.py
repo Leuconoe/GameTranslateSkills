@@ -1,4 +1,6 @@
-"""aa_catalog.py - Addressables 1.x catalog.json: bundle CRC/size proof and patch for replaced bundles.
+"""aa_catalog.py - Addressables catalog (1.x catalog.json, 2.x catalog.bin): bundle CRC/size proof and patch for
+replaced bundles. 2.x binary: each clean bundle's adjacent LE uint32 (m_Crc, m_BundleSize) pair must occur exactly
+once in catalog.bin (prove); patch rewrites only those 8 bytes per overlay bundle; verify allows no other byte change.
 
   python -I aa_catalog.py prove  --romfs <romfs_original>                     recompute m_Crc/m_BundleSize of every
                                                                              local bundle option from the clean files
@@ -156,9 +158,53 @@ def patch_text(cat, changes):
     return text
 
 
+# ---------------- Addressables 2.x binary catalog.bin ----------------
+# AssetBundleRequestOptions are fixed-size records; m_Crc and m_BundleSize sit next to each other as two LE uint32.
+# Without a format parser the clean pair (crc, size) of every local bundle must occur exactly once in the file (fail
+# closed otherwise); patch overwrites only those 8 bytes, so no offset moves.
+def bin_slots(cat, aa_dir):
+    """{rel bundle path: (offset, crc_on, crc, size)} from the clean bundles; SystemExit unless each pair is unique."""
+    out, bad = {}, []
+    for f in sorted(Path(aa_dir).rglob('*.bundle')):
+        b = f.read_bytes()
+        crc, rel = bundle_crc(b), f.relative_to(aa_dir).as_posix()
+        for on, pair in ((True, struct.pack('<II', crc, len(b))), (False, struct.pack('<II', 0, len(b)))):
+            hits = [m.start() for m in re.finditer(re.escape(pair), cat)]
+            if len(hits) == 1:
+                out[rel] = (hits[0], on, crc, len(b))
+                break
+            if hits:
+                bad.append(f'{rel}: (crc{"" if on else "=0"}, size) pair occurs {len(hits)}x')
+                break
+        else:
+            bad.append(f'{rel}: (crc, size) pair not in catalog')
+    if bad:
+        sys.exit('catalog.bin slots unproven:\n' + '\n'.join(bad[:20]))
+    offs = sorted(o for o, *_ in out.values())
+    assert all(b - a >= 8 for a, b in zip(offs, offs[1:])), 'overlapping catalog.bin slots'
+    return out
+
+
+def bin_patch(cat, slots, rels, ov_aa):
+    cat, rep = bytearray(cat), []
+    for rel in rels:
+        off, on, crc0, sz0 = slots[rel]
+        b = (ov_aa / rel).read_bytes()
+        new = (bundle_crc(b) if on else 0, len(b))
+        cat[off:off + 8] = struct.pack('<II', *new)
+        rep.append(f'{rel}\tcrc {crc0 if on else 0} -> {new[0]}\tsize {sz0} -> {new[1]}')
+    return bytes(cat), rep
+
+
+def is_bin(a):
+    return a.catalog.endswith('.bin')
+
+
 # ---------------- commands ----------------
 def paths(a):
     rom = Path(a.romfs)
+    if a.catalog is None:  # auto: 1.x json, else 2.x binary
+        a.catalog = 'catalog.json' if (rom / a.aa / 'catalog.json').exists() else 'catalog.bin'
     ov = overlay_root(a.overlay) if a.overlay else None
     src = ov / a.aa / a.catalog if ov and (ov / a.aa / a.catalog).exists() else rom / a.aa / a.catalog
     return rom, ov, src
@@ -166,6 +212,10 @@ def paths(a):
 
 def prove(a):
     rom, _, src = paths(a)
+    if is_bin(a):
+        s = bin_slots(src.read_bytes(), rom / a.aa)
+        print(f'prove catalog.bin bundles={len(s)} crc_on={sum(v[1] for v in s.values())} mismatch=0')
+        return True
     opts = Catalog(src.read_text(encoding='utf-8')).options()
     bad, n, zero = [], 0, 0
     for rel, (_, o) in sorted(opts.items()):
@@ -192,8 +242,23 @@ def targets(rom, ov, a, opts):
     return rels
 
 
+def bin_targets(ov, a, slots):
+    rels = sorted(p.relative_to(ov / a.aa).as_posix() for p in (ov / a.aa).rglob('*.bundle'))
+    miss = [r for r in rels if r not in slots]
+    if miss:
+        sys.exit(f'overlay bundles without a catalog slot: {miss[:10]}')
+    return rels
+
+
 def patch(a):
     rom, ov, src = paths(a)
+    if is_bin(a):  # always from the clean catalog: offsets are fixed, every overlay bundle re-patched
+        c0 = (rom / a.aa / a.catalog).read_bytes()
+        slots = bin_slots(c0, rom / a.aa)
+        new, rep = bin_patch(c0, slots, bin_targets(ov, a, slots), ov / a.aa)
+        w_atomic(ov / a.aa / a.catalog, new)
+        print(f'patch catalog.bin bundles={len(rep)} -> {ov / a.aa / a.catalog}', *rep, sep='\n')
+        return
     cat = Catalog(src.read_text(encoding='utf-8'))
     opts = cat.options()
     changes, rep = {}, []
@@ -212,6 +277,24 @@ def patch(a):
 
 def verify(a):
     rom, ov, _ = paths(a)
+    if is_bin(a):  # independent: re-derive slots from clean files, every changed byte must be a target slot
+        c0, c1 = (rom / a.aa / a.catalog).read_bytes(), (ov / a.aa / a.catalog).read_bytes()
+        slots = bin_slots(c0, rom / a.aa)
+        tg = bin_targets(ov, a, slots)
+        bad = [] if len(c0) == len(c1) else ['catalog length differs']
+        win = {}
+        for rel in tg:
+            off, on, _, _ = slots[rel]
+            b = (ov / a.aa / rel).read_bytes()
+            win[off] = struct.pack('<II', bundle_crc(b) if on else 0, len(b))
+        if not bad:
+            for i in (i for i in range(len(c0)) if c0[i] != c1[i]):
+                if not any(o <= i < o + 8 for o in win):
+                    bad.append(f'non-target byte differs at {i}')
+            bad += [f'slot {o}: {c1[o:o + 8].hex()} != {w.hex()}' for o, w in win.items() if c1[o:o + 8] != w]
+        print(f'catalog verify (bin) targets={len(tg)} changed_bytes={sum(x != y for x, y in zip(c0, c1))} '
+              f'bad={len(bad)}', *bad[:20], sep='\n')
+        return not bad
     c0 = Catalog((rom / a.aa / a.catalog).read_text(encoding='utf-8'))
     c1 = Catalog((ov / a.aa / a.catalog).read_text(encoding='utf-8'))
     bad = [f'top-level field differs: {k}' for k in c0.d if k not in ('m_EntryDataString', 'm_ExtraDataString')
@@ -288,6 +371,32 @@ def selftest():
         patch(ns)
         assert verify(ns)
         assert Catalog((ov / 'romfs/aa/catalog.json').read_text()).options()['S/a.bundle'][1]['m_Crc'] == zlib.crc32(b''.join(data2))
+    with tempfile.TemporaryDirectory() as t:  # 2.x catalog.bin: CRC-on slot patched in place, CRC-off slot keeps 0
+        rom, ov = Path(t, 'rom'), Path(t, 'b')
+        fs_b = hdr + struct.pack('>qIII', 0, len(bi), len(bi), 0x40) + bi + b''.join(data) + b'\0'  # size differs
+        w_atomic(rom / 'aa' / 'S/a.bundle', fs)
+        w_atomic(rom / 'aa' / 'S/b.bundle', fs_b)
+        crc = zlib.crc32(b''.join(data))
+        cat0 = b'HDR!' + struct.pack('<II', crc, len(fs)) + b'pad.' + struct.pack('<II', 0, len(fs_b)) + b'tail'
+        w_atomic(rom / 'aa' / 'catalog.bin', cat0)
+        ns = argparse.Namespace(romfs=str(rom), overlay=str(ov), aa='aa', catalog=None)
+        assert prove(ns) and ns.catalog == 'catalog.bin'
+        a2 = hdr + struct.pack('>qIII', 0, len(bi2), len(bi2), 0x40) + bi2 + b''.join(data2)
+        w_atomic(ov / 'romfs' / 'aa' / 'S/a.bundle', a2)
+        w_atomic(ov / 'romfs' / 'aa' / 'S/b.bundle', fs_b + b'xx')
+        patch(ns)
+        assert verify(ns)
+        got = (ov / 'romfs/aa/catalog.bin').read_bytes()
+        assert got == b'HDR!' + struct.pack('<II', zlib.crc32(b''.join(data2)), len(a2)) + b'pad.' + \
+            struct.pack('<II', 0, len(fs_b) + 2) + b'tail'
+        w_atomic(ov / 'romfs/aa/catalog.bin', got[:-1] + b'X')  # a non-slot byte change must fail verify
+        assert not verify(ns)
+        w_atomic(rom / 'aa' / 'catalog.bin', cat0 + struct.pack('<II', crc, len(fs)))  # ambiguous pair: fail closed
+        try:
+            prove(argparse.Namespace(romfs=str(rom), overlay=None, aa='aa', catalog='catalog.bin'))
+            raise AssertionError('ambiguous slot accepted')
+        except SystemExit:
+            pass
     print('aa_catalog selftest OK')
 
 
@@ -297,7 +406,7 @@ def main():
     ap.add_argument('--romfs')
     ap.add_argument('--overlay')
     ap.add_argument('--aa', default='Data/StreamingAssets/aa')
-    ap.add_argument('--catalog', default='catalog.json')
+    ap.add_argument('--catalog', default=None, help='default: catalog.json if present, else catalog.bin')
     a = ap.parse_args()
     if a.cmd == 'selftest':
         return selftest()

@@ -433,7 +433,12 @@ def halo_final(cand_png, src_png, out_png, glow_on=True):
     peak = float(np.percentile(gl, 90)) / 255.0 if gl.size else 0.8
     out = c.copy()
     out[:, :, :3][al < 1] = 255.0
-    out[:, :, 3] = np.maximum(al, glow * peak * 255.0) if glow_on else al
+    A = np.maximum(al, glow * peak * 255.0) if glow_on else al
+    # the rebuilt glow is white: composite the candidate's edge over it so a dark/noisy low-alpha rim
+    # of the candidate does not turn the glow grey (premultiplied over-white where glow alpha exceeds al)
+    w = (al / np.maximum(A, 1e-3))[:, :, None]
+    out[:, :, :3] = out[:, :, :3] * w + 255.0 * (1 - w)
+    out[:, :, 3] = A
     Image.fromarray(np.clip(out, 0, 255).astype(np.uint8)).save(out_png)
 
 

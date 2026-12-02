@@ -1,6 +1,6 @@
 """unity_font.py - Korean glyphs for a Unity dynamic Font (m_FontData = embedded CID-keyed OTF/CFF).
 
-  python -I unity_font.py inventory -p <_work/TID>            -> 50_test/artifacts/font_<tag>/FONT_INVENTORY.tsv (+ refs)
+  python -I unity_font.py inventory -p <_work/TID> [--files F1,F2|@list]  -> 50_test/artifacts/font_<tag>/FONT_INVENTORY.tsv (+ refs)
   python -I unity_font.py merge -p P --font NAME --ko ROLE=PATH[=SHA256] [--ko ...] [--ratio 0.95]
         -> 90_tools/work/font_<tag>/<NAME>_<sha8>_ko_<tag>.otf (+ _orig.otf, merge_meta.json, added_glyphs.tsv)
   python -I unity_font.py fontcheck -p P     original-glyph preservation + new-glyph transform + render probe
@@ -37,7 +37,7 @@ from ucommon import JP, base_root, load_env, overlay_root  # noqa: E402
 
 SKIP_DIRS = {'movie', 'sound', 'TSV'}
 ASCII_ONLY = re.compile(r'[\x00-\x7f]*')
-MB_SCAN = ('Data/data.unity3d', 'Data/StreamingAssets/model', 'Data/StreamingAssets/pc', 'Data/StreamingAssets/contents',
+MB_SCAN = ('Data/data.unity3d', 'Data/StreamingAssets/aa', 'Data/StreamingAssets/model', 'Data/StreamingAssets/pc', 'Data/StreamingAssets/contents',
            'Data/Resources')
 REF_KANJI, REF_HANGUL = '国語東京会', '한국어가나다라갈레'
 BLANK_OK = {0x3164}  # HANGUL FILLER is blank by design
@@ -131,6 +131,12 @@ def inventory(p):
     p.art.mkdir(parents=True, exist_ok=True)
     fonts, refs, objs_out = [], collections.Counter(), []
     files = unity_files(p.rom)
+    if p.a.files:  # large Addressables trees (30k bundles) take hours: scan only the listed files
+        want = set(Path(p.a.files[1:]).read_text(encoding='utf-8').split() if p.a.files.startswith('@')
+                   else p.a.files.split(','))
+        missing = want - set(files)
+        assert not missing, f'--files not under romfs_original/Data: {sorted(missing)[:5]}'
+        files = [f for f in files if f in want]
     for n, rel in enumerate(files):
         try:
             objs = list(load_env(p.rom / rel, rel, p.rom).objects)
@@ -889,6 +895,8 @@ def main():
                     'the merged program (Texts bound to an OS-font reference); a static baked Font among them '
                     '(m_ConvertCase != -2) is switched to dynamic (-2, m_CharacterRects emptied)')
     ap.add_argument('--tag', default='r1')
+    ap.add_argument('--files', help='inventory: only these romfs-relative files (comma list or @file, one per line), '
+                    'e.g. the Font holders from unity_inventory.tsv')
     ap.add_argument('--base')
     ap.add_argument('--out')
     a = ap.parse_args()

@@ -8,6 +8,10 @@ TMP 3.x FontAsset 1.1.0 m_GlyphTable + m_CharacterTable; Alpha8 atlas, plain or 
   python -I unity_tmp_font.py noop -p P --asset REL:PID    load + save unchanged -> every object raw-exact
   python -I unity_tmp_font.py settings -p P --asset REL:PID --set FIELD=INT [--base DIR] [--out DIR]
         int fields of one MonoBehaviour, e.g. TMP_Settings m_UseModernHangulLineBreakingRules=1 (wrap Korean at spaces)
+  python -I unity_tmp_font.py pptr -p P --asset REL:PID --from FID:PID --to FID:PID [--base DIR] [--out DIR]
+        repoint one PPtr of a typetree-stripped MonoBehaviour (raw; the old PPtr must occur exactly once), e.g.
+        TMP_Settings m_defaultFontAsset -> the dynamic Korean fallback asset when a game script rewrites the
+        default asset's fallback table at runtime (Hangul then shows as the missing-glyph box)
   python -I unity_tmp_font.py selftest
 Method: every character used by the current Korean text (unity_font.used_text) that the asset and its same-file
 fallbacks lack is rendered from the --ko sources (first source with an outline wins) and appended as a new TMP_Glyph.
@@ -36,6 +40,7 @@ import argparse
 import hashlib
 import json
 import math
+import struct
 import sys
 from pathlib import Path
 
@@ -880,8 +885,64 @@ def settings(c):
     return ok
 
 
+def parse_ref(s):
+    """'FILE_ID:PATH_ID' -> (int, int)"""
+    f, p = s.split(':', 1)
+    return int(f), int(p)
+
+
+def swap_pptr(raw, frm, to):
+    """raw object bytes with its single PPtr (int32 file id, int64 path id) == frm replaced by to."""
+    old, new = struct.pack('<iq', *frm), struct.pack('<iq', *to)
+    n = raw.count(old)
+    if n != 1:
+        raise SystemExit(f'PPtr {frm} occurs {n}x in the object (need exactly 1)')
+    return raw.replace(old, new)
+
+
+def pptr(c):
+    """Repoint one PPtr of a typetree-stripped MonoBehaviour, e.g. TMP_Settings m_defaultFontAsset -> a dynamic Korean
+    fallback asset when a game script rewrites the default asset's fallback table at runtime. The old (file id, path id)
+    must occur exactly once in the raw object and the new target must exist. Independent reload: every other object
+    raw-exact, the target object differs only in those 12 bytes."""
+    rel, pid = parse_asset(c.a.asset)
+    frm, to = parse_ref(c.a.frm), parse_ref(c.a.to)
+    srcp = c.src(rel)
+    env = UnityPy.load(str(srcp))
+    ob = objs(env)
+    raw0 = ob[pid].get_raw_data()
+    if to[1] == 0:
+        sys.exit('--to path id 0 (null) is not a repoint')
+    if to[0] == 0:
+        assert to[1] in ob, f'--to {to}: no such object in {rel}'
+    else:
+        ext = Path(ob[pid].assets_file.externals[to[0] - 1].path.replace('\\', '/')).name
+        tgt = c.src((Path(rel).parent / ext).as_posix())
+        assert any(x.path_id == to[1] for x in UnityPy.load(str(tgt)).objects), f'--to {to}: not in {ext}'
+    raw1 = swap_pptr(raw0, frm, to)
+    ob[pid].set_raw_data(raw1)
+    out = c.out / 'romfs' / rel
+    w_atomic(out, env.file.save())
+    r0, r1 = raw_map(UnityPy.load(str(srcp))), raw_map(UnityPy.load(str(out)))
+    bad = [k for k in r0 if k != pid and r0[k] != r1.get(k)] + (['object set'] if set(r0) != set(r1) else [])
+    d = [i for i in range(len(raw0)) if len(r1[pid]) != len(raw0) or r1[pid][i] != raw0[i]]
+    ok = not bad and r1[pid] == raw1 and len(d) <= 12 and d and d[-1] - d[0] < 12
+    print(f'tmp pptr {rel}:{pid} {frm} -> {to} other_raw_changed={len(bad)} changed_bytes={len(d)} out={out} '
+          f'{"PASS" if ok else "FAIL"}')
+    return ok
+
+
 def selftest():
     import numpy as np
+    assert parse_ref('3:48') == (3, 48)
+    r = b'head' + struct.pack('<iq', 3, 48) + b'tail' + struct.pack('<iq', 0, 48)
+    assert swap_pptr(r, (3, 48), (3, 47)) == b'head' + struct.pack('<iq', 3, 47) + b'tail' + struct.pack('<iq', 0, 48)
+    for bad_raw in (b'none', r + struct.pack('<iq', 3, 48)):  # absent or ambiguous: fail closed
+        try:
+            swap_pptr(bad_raw, (3, 48), (3, 47))
+            raise AssertionError('swap_pptr accepted a non-unique PPtr')
+        except SystemExit:
+            pass
     assert parse_sets(['m_UseModernHangulLineBreakingRules=1', 'x=0']) == {'m_UseModernHangulLineBreakingRules': 1, 'x': 0}
     # SDF of a square: edge at 0.5, slope 1/(2*gs) per texel, symmetric
     pad, gs, w = 5, 6.0, 10
@@ -947,8 +1008,10 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'selftest'])
+    ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'pptr', 'selftest'])
     ap.add_argument('--set', action='append', default=[], help='settings: FIELD=INT on the --asset MonoBehaviour')
+    ap.add_argument('--from', dest='frm', help='pptr: current FILE_ID:PATH_ID (must occur once in the raw object)')
+    ap.add_argument('--to', help='pptr: new FILE_ID:PATH_ID')
     ap.add_argument('-p')
     ap.add_argument('--asset', help='REL:PATH_ID[@SERIALIZED_FILE] of the TMP font asset (MonoBehaviour); @NAME scopes ids in bundles whose files reuse path ids')
     ap.add_argument('--ko', action='append', default=[], help='ROLE=PATH[=SHA256] glyph source, in priority order')
@@ -966,7 +1029,7 @@ def main():
     if a.cmd == 'selftest':
         return selftest()
     c = Ctx(a)
-    r = {'build': build, 'verify': verify, 'noop': noop, 'settings': settings}[a.cmd](c)
+    r = {'build': build, 'verify': verify, 'noop': noop, 'settings': settings, 'pptr': pptr}[a.cmd](c)
     return 0 if r in (None, True) else 1
 
 

@@ -82,6 +82,7 @@ SHA-256을 기록하며, 모듈 이름이 겹치면 이름을 바꿔 둔다(예:
 | `psb.py` | PSB v2–v4 reader/serializer (scn·config·info PSB 바이트 동일 재생성, v4 체크섬) |
 | `m2arc.py` | MDF(MT19937 XOR + zlib), 아카이브 `list`/`dump`/재구성(키 추가 금지, 오프셋 순서 유지), patch override, `findkey` |
 | `m2_adapter.py` | `scripts/bulk/bulk_tool.py` 어댑터: scn 대사·제목·선택지, scenelist, config `text.psb.m`, Squirrel nut(`NUT_ALLOW.txt` 허용 목록만), `*speaker`/`*disp`. 행별 개행 형태 보존, count 필드 갱신 |
+| `krkr_adapter.py` | KiriKiri Z(xp3·M2 `.m` 래핑 없는 loose RomFS) 어댑터: `scn/*.scn` emote PSB(키·행 = `m2_adapter.values`, `*speaker`/`*disp`; `texts[j][0]` 객체 id는 stand/face/voice 명령이 쓰므로 유지하고 표시명 `texts[j][1][0][0]`만 씀), `locale/tipsindex.ini`(마지막 TAB 필드)·`locale/tipsdetail.ks`(본문 줄) UTF-16LE CRLF, BOM 유무 유지. 컴파일된 TJS2 바이트코드(`TJS2100`) UI 문자열은 미지원. 첫 사용: 2026-12 |
 | `m2font.py` | PSB v4 A8 아틀라스 한글 페이지 추가 + raw TTF(`scripts/fonts/ttf_append.py`) `build`/`verify`/`check` |
 | `m2img.py` | 텍스처 코덱(RGBA8=BGRA/A8L8/L8/A8) `export`/`compose`/`import`(같은 크기 제자리 교체) |
 

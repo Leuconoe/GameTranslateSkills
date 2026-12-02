@@ -19,12 +19,18 @@ always tell: Variable Barricade SYSTEM/GLOBAL/MENU.tid (flag 0x82) stores ARGB, 
                                                                   file@offset and keep every other byte identical
   python -I tid_image.py selftest
   (png/put take an optional trailing `--order <byte order>` for raw TIDs)
-Needs numpy, texture2ddecoder (decode), etcpak (encode), Pillow (png).
+Needs numpy, texture2ddecoder (decode), etcpak (encode), Pillow (png); $GT_PYLIB (default E:\\NSW\\_tools\\python)
+is a fallback import path for them.
 """
+import os
 import struct
 import sys
 
 import numpy as np
+
+_PYLIB = os.environ.get('GT_PYLIB', r'E:\NSW\_tools\python')
+if os.path.isdir(_PYLIB) and _PYLIB not in sys.path:
+    sys.path.append(_PYLIB)  # fallback only: installed packages win
 
 BPB = {b'DXT1': 8, b'DXT3': 16, b'DXT5': 16}
 ORDER = {'rgba': [0, 1, 2, 3], 'bgra': [2, 1, 0, 3], 'argb': [1, 2, 3, 0], 'abgr': [3, 2, 1, 0]}  # stored -> RGBA
@@ -54,6 +60,22 @@ def header(b):
     except UnicodeDecodeError:  # Sullyland GAME TIDs carry cp932 names
         nm = nm.decode('cp932', 'replace')
     return dict(flag=b[3], w=w, h=h, fmt=fmt, off=off, size=size, name=nm)
+
+
+def alpha_pos(b):
+    """raw TID: stored byte position (0-3) that looks like alpha (clearly the most values in {0, 255}), else None.
+    A heuristic for a wrong byte order (e.g. ARGB read as RGBA); it cannot tell R/B swaps apart."""
+    hd = header(b)
+    if hd['fmt'] != 'raw':
+        return None
+    a = np.frombuffer(bytes(b[hd['off']:hd['off'] + hd['size']]), np.uint8).reshape(-1, 4)
+    e = (a == 0) | (a == 255)
+    e = e[~e.all(1)]  # pixels made only of 0/255 bytes (empty, white, black) say nothing about the order
+    if not len(e):
+        return None
+    f = e.mean(0)
+    k = int(f.argmax())
+    return k if f[k] >= 0.6 and f[k] - np.sort(f)[-2] >= 0.3 else None
 
 
 def to_rgba(b, bgra=None, order=None):
@@ -180,6 +202,7 @@ def selftest():
                 assert np.array_equal(to_rgba(ob_, order=od), e), od
             argb = put_rgba(b, e, order='argb')
             assert list(argb[0x80:0x84]) == [255, 200, 40, 10], list(argb[0x80:0x84])  # A,R,G,B of the red pixel
+            assert alpha_pos(nb) == 3 and alpha_pos(argb) == 0 and alpha_pos(_make(4, 4, 'raw')) is None
     # embedded TIDs: a container holding two textures behind a junk prefix
     t1, t2 = _make(8, 8, b'DXT5', np.full((8, 8, 4), 255, np.uint8)), _make(4, 4, 'raw', np.zeros((4, 4, 4), np.uint8))
     cont = b'CL3L' + bytes(12) + t1 + b'TIDx' + t2

@@ -18,6 +18,7 @@ The broker writes <workdir>/r/READY.json when connected. Other request writers m
 q/<id>.json; the broker retries locked/partial files with backoff and quarantines a still-unreadable one as .bad
 (with an isError result) instead of exiting. Stop the broker with: call <workdir> __quit__ {}.
 Stop a game with eden_stop (not eden_stop_session) so the session stays registered.
+Logs: eden_get_logs takes tail_lines (1..2000) and contains / minimum_level; there is no `lines` argument.
 Software keyboard applet (name entry): while it is open the render-surface screenshot fails/times out, and pad/touch ops
 do not reach it. A stale ROUTE.json (recorded on another build or save state) can open it by pressing A on a name field.
 Workaround: capture with PrintWindow on the owned Eden PID's top-level window, type with WM_CHAR posted to that window,

@@ -20,6 +20,7 @@ description: "Overall analysis entry stage for game localization: extract game f
   `00_source/`에는 인벤토리와 메타데이터만 둔다)
 - `PROJECT.md`와 `preflight-checks.md`의 현재 프로젝트 루트·Title ID·출력 경로 정책
 - 플랫폼 어댑터 로드: `$GT_HOME/platforms/<platform>/PLATFORM.md` + `extract.md`
+- NSW nstool은 PowerShell에서 실행한다. Git Bash로 돌리면 `MSYS_NO_PATHCONV=1`을 붙인다(없으면 `-x /1` 같은 가상 경로가 Windows 경로로 바뀌어 종료 코드 0의 빈 추출이 된다, `platforms/nsw/extract.md`). 출력 파일 수·크기로 빈 추출이 아닌지 확인한다.
 
 ## 절차
 

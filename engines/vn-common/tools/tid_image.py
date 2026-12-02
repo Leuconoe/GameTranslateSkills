@@ -12,7 +12,7 @@ always tell: Variable Barricade SYSTEM/GLOBAL/MENU.tid (flag 0x82) stores ARGB, 
   python -I tid_image.py info <file.tid...>
   python -I tid_image.py png  <file.tid> <out.png>
   python -I tid_image.py put  <file.tid> <edited.png> <out.tid>   only 4x4 blocks whose pixels differ from the
-                                                                  decoded source are re-encoded (DXT1/DXT5 via etcpak);
+                                                                  decoded source are re-encoded (DXT1/DXT5 via etcpak, DXT3 built in);
                                                                   header and every untouched block stay byte-identical
   python -I tid_image.py scan <container...>                      TIDs embedded in a container (e.g. Otomate .CL3)
                                                                   printed as file@offset; info/png/put accept
@@ -78,6 +78,59 @@ def alpha_pos(b):
     return k if f[k] >= 0.6 and f[k] - np.sort(f)[-2] >= 0.3 else None
 
 
+def _565(c):
+    """(..., ) uint16 RGB565 -> (..., 3) int RGB888 (bit replication)"""
+    c = np.asarray(c, int)
+    r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+    return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)], -1)
+
+
+def _bc2_decode(d, wb, hb):
+    """DXT3/BC2 -> (hb*4, wb*4, 4) RGBA. Block = 8 B explicit 4-bit alpha (pixel i = nibble i, low first) + a BC1
+    colour block that is always read in 4-colour mode."""
+    blk = np.frombuffer(d, np.uint8).reshape(-1, 16)
+    al = np.empty((len(blk), 16), np.uint8)
+    al[:, 0::2], al[:, 1::2] = blk[:, :8] & 15, blk[:, :8] >> 4
+    c = blk[:, 8:].astype(np.uint32)
+    p0, p1 = _565(c[:, 0] | c[:, 1] << 8), _565(c[:, 2] | c[:, 3] << 8)
+    pal = np.stack([p0, p1, (2 * p0 + p1) // 3, (p0 + 2 * p1) // 3], 1)
+    idx = (c[:, 4] | c[:, 5] << 8 | c[:, 6] << 16 | c[:, 7] << 24)[:, None] >> (2 * np.arange(16, dtype=np.uint32)) & 3
+    px = np.concatenate([pal[np.arange(len(blk))[:, None], idx], (al * 17)[..., None]], -1).astype(np.uint8)
+    return px.reshape(hb, wb, 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(hb * 4, wb * 4, 4)
+
+
+def _bc2_encode(rgba, w, h):
+    """RGBA bytes (w, h multiples of 4) -> DXT3 blocks, row-major. Alpha: round(a/17). Colour: PCA range fit with
+    4-colour-mode endpoints (c0 > c1; c0 == c1 -> all index 0) and nearest-palette indices.
+    ponytail: single-pass range fit (no endpoint refinement); add iterative least-squares if gradients band visibly."""
+    a = np.frombuffer(rgba, np.uint8).reshape(h // 4, 4, w // 4, 4, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16, 4)
+    nib = (a[..., 3].astype(int) * 15 + 127) // 255
+    alpha = (nib[:, 0::2] | nib[:, 1::2] << 4).astype(np.uint8)
+    p = a[..., :3].astype(float)
+    mu = p.mean(1, keepdims=True)
+    cov = np.einsum('nki,nkj->nij', p - mu, p - mu)
+    v = np.ones((len(a), 3))
+    for _ in range(8):
+        v = np.einsum('nij,nj->ni', cov, v)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-9)
+    t = np.einsum('nki,ni->nk', p - mu, v)
+    ends = [mu[:, 0] + v * t.max(1, keepdims=True), mu[:, 0] + v * t.min(1, keepdims=True)]
+    q = [np.clip(np.rint(e * np.array([31, 63, 31]) / 255), 0, [31, 63, 31]).astype(int) for e in ends]
+    c0, c1 = [(x[:, 0] << 11) | (x[:, 1] << 5) | x[:, 2] for x in q]
+    sw = c0 < c1
+    c0, c1 = np.where(sw, c1, c0), np.where(sw, c0, c1)
+    e0, e1 = _565(c0), _565(c1)
+    pal = np.stack([e0, e1, (2 * e0 + e1) // 3, (e0 + 2 * e1) // 3], 1)
+    idx = ((p[:, :, None, :] - pal[:, None]) ** 2).sum(-1).argmin(2)
+    idx[c0 == c1] = 0
+    bits = (idx.astype(np.uint64) << (2 * np.arange(16, dtype=np.uint64))).sum(1)
+    out = np.zeros((len(a), 16), np.uint8)
+    out[:, :8] = alpha
+    out[:, 8], out[:, 9], out[:, 10], out[:, 11] = c0 & 255, c0 >> 8, c1 & 255, c1 >> 8
+    out[:, 12:] = (bits[:, None] >> (8 * np.arange(4, dtype=np.uint64)) & 255).astype(np.uint8)
+    return out.tobytes()
+
+
 def to_rgba(b, bgra=None, order=None):
     hd = header(b)
     w, h, o = hd['w'], hd['h'], hd['off']
@@ -85,8 +138,10 @@ def to_rgba(b, bgra=None, order=None):
     if hd['fmt'] == 'raw':
         a = np.frombuffer(d, np.uint8).reshape(h, w, 4)
         return a[..., ORDER[_order(hd, bgra, order)]].copy()
-    import texture2ddecoder
     wb, hb = -(-w // 4), -(-h // 4)
+    if hd['fmt'] == b'DXT3':
+        return _bc2_decode(d, wb, hb)[:h, :w].copy()
+    import texture2ddecoder
     fn = {b'DXT1': texture2ddecoder.decode_bc1, b'DXT5': texture2ddecoder.decode_bc3}.get(hd['fmt'])
     assert fn, f'decode not supported for {hd["fmt"]}'
     a = np.frombuffer(fn(d, wb * 4, hb * 4), np.uint8).reshape(hb * 4, wb * 4, 4)[..., [2, 1, 0, 3]]
@@ -104,9 +159,7 @@ def put_rgba(b, rgba, orig=None, bgra=None, order=None):
         a = rgba[..., np.argsort(ORDER[_order(hd, bgra, order)])]
         out[o:o + hd['size']] = np.ascontiguousarray(a).tobytes()
         return bytes(out)
-    import etcpak
-    enc_fn = {b'DXT1': etcpak.compress_bc1, b'DXT5': etcpak.compress_bc3}.get(hd['fmt'])
-    assert enc_fn, f'encode not supported for {hd["fmt"]}'
+    enc_fn = _encoder(hd['fmt'])
     bpb = BPB[hd['fmt']]
     if orig is None:
         orig = to_rgba(b)
@@ -140,6 +193,16 @@ def put_rgba(b, rgba, orig=None, bgra=None, order=None):
     return bytes(out)
 
 
+def _encoder(fmt):
+    """(rgba bytes, w, h) -> row-major blocks: DXT3 built in, DXT1/DXT5 via etcpak"""
+    if fmt == b'DXT3':
+        return _bc2_encode
+    import etcpak
+    fn = {b'DXT1': etcpak.compress_bc1, b'DXT5': etcpak.compress_bc3}.get(fmt)
+    assert fn, f'encode not supported for {fmt}'
+    return fn
+
+
 def _make(w, h, fmt, rgba=None):
     """synthetic TID (selftest)."""
     hdr = bytearray(0x80)
@@ -156,8 +219,7 @@ def _make(w, h, fmt, rgba=None):
     if rgba is not None:
         if fmt == 'raw':
             return put_rgba(b, rgba)
-        import etcpak
-        enc = {b'DXT1': etcpak.compress_bc1, b'DXT5': etcpak.compress_bc3}[fmt]
+        enc = _encoder(fmt)
         ws, hs = -(-w // 4) * 4, -(-h // 4) * 4
         full = np.zeros((hs, ws, 4), np.uint8)
         full[:h, :w] = rgba
@@ -168,7 +230,16 @@ def _make(w, h, fmt, rgba=None):
 
 def selftest():
     rng = np.random.default_rng(1)
-    for fmt in (b'DXT5', b'DXT1', 'raw'):
+    # DXT3 against a hand-built block: nibble alpha (pixel 0 low nibble), c0 red / c1 blue, indices 0,1,2,3,0...
+    kb = bytes([0xF0, 0x0F] + [0xFF] * 6) + struct.pack('<HHI', 0xF800, 0x001F, 0xE4E4E4E4)
+    kd = _bc2_decode(kb, 1, 1)
+    assert kd[0, 0, 3] == 0 and kd[0, 1, 3] == 255 and kd[0, 2, 3] == 255 and kd[0, 3, 3] == 0, kd[0, :, 3]
+    assert list(kd[0, 0, :3]) == [255, 0, 0] and list(kd[0, 1, :3]) == [0, 0, 255] and list(kd[0, 2, :3]) == [170, 0, 85]
+    ga = np.zeros((4, 8, 4), np.uint8)
+    ga[..., 0], ga[..., 3] = np.arange(8) * 32, (np.arange(8) * 36)[None]  # red ramp + alpha ramp, two blocks
+    gd = _bc2_decode(_bc2_encode(ga.tobytes(), 8, 4), 2, 1)
+    assert np.abs(gd.astype(int) - ga).max() <= 12, np.abs(gd.astype(int) - ga).max()
+    for fmt in (b'DXT5', b'DXT3', b'DXT1', 'raw'):
         w, h = 64, 32
         img = np.zeros((h, w, 4), np.uint8)
         img[..., 0], img[..., 1], img[..., 2], img[..., 3] = 200, 40, 10, 255  # red: channel order check

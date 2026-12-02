@@ -30,6 +30,9 @@ Spec columns: key status mode tex_id box also tex_id_p2 ja ko font fill bands tb
   gradient/textured plates such as parchment, where one flat colour leaves glyph-shaped patches; `row` fills each masked
   pixel with the median of its row's plate pixels, for horizontally striped/scanline plates where inpaint leaves blotches;
   `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip))
+  [plate] (badge/page: plate colour for the erase mask/fill instead of the box-border median, which is wrong when the
+  text fills the box height or the border is transparent: `#rrggbb[aa]` explicit, `local` = most common opaque colour
+  inside the box; empty/`-` = border median as before)
   [clip] (badge/page: `diamond[:INSET]` limits the erase mask and the plate-colour sample to the box's inscribed
   diamond shrunk by INSET px, for diamond name plates whose outline/outside must stay untouched; box = whole plate)
   [erase=ink[:#rrggbb]] (badge: lettering drawn on / cut out of ink blocks over transparency, e.g. white kana on black
@@ -594,6 +597,20 @@ def badge_mask(sub, bgc, thr, dilate=1):
     return cv2.dilate(m, np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)).astype(bool)
 
 
+def plate_color(sub, inside, spec):
+    """badge/page `plate` column -> RGBA plate colour instead of the box-border median (which fails when the text
+    fills the box height or the border is transparent): `#rrggbb[aa]` explicit (alpha default 255), `local` = the most
+    common opaque colour bin inside the box (median of that bin; alpha = median alpha of the bin)."""
+    if spec.startswith('#'):
+        s = spec.lstrip('#')
+        return np.array([int(s[i:i + 2], 16) for i in range(0, len(s), 2)] + [255] * (4 - len(s) // 2), float)
+    assert spec == 'local', f'plate: #rrggbb[aa] | local, got {spec!r}'
+    px = sub[inside & (sub[:, :, 3] > 200)].astype(int)
+    assert len(px), 'plate=local: no opaque pixel in the box'
+    u, n = np.unique(px[:, :3] // 8, axis=0, return_counts=True)
+    return np.median(px[(px[:, :3] // 8 == u[n.argmax()]).all(1)], axis=0)
+
+
 def ink_mask(sub, thr, dilate=1, inkc=None):
     """erase=ink: ink colour = median of the most common opaque colour bin (or inkc); mask = visible pixels differing
     from it by > thr, grown by `dilate` px but kept on visible pixels. Returns (mask, ink rgb)."""
@@ -692,7 +709,8 @@ def apply_row(a, r, box, it, fonts):
             dd = np.abs(xx - (w - 1) / 2) / (w / 2 - inset) + np.abs(yy - (h - 1) / 2) / (h / 2 - inset)
             inside = dd <= 1
             bd = sub[inside & (dd > 0.97)].astype(int)
-        bgc = np.median(bd, axis=0)
+        bgc = plate_color(sub, inside, (r.get('plate') or '').strip()) if (r.get('plate') or '-').strip() != '-' \
+            else np.median(bd, axis=0)
         er = r.get('erase') or ''
         if er.startswith('ink'):  # lettering on ink blocks over transparency: mask = visible non-ink pixels
             mask, inkc = ink_mask(sub, int(r.get('thr') or 48), int(r.get('dilate') or 1),
@@ -1309,6 +1327,14 @@ def selftest():
     bg = np.array([200, 200, 200, 200])
     assert badge_mask(pl, bg, 48).sum() == 9 and badge_mask(pl, bg, 48, 3).sum() == 49
     assert not badge_mask(pl, bg, 48)[10, 13] and badge_mask(pl, bg, 48, 3)[10, 13]
+    # plate=: text filling the box height + transparent border -> the border median is wrong; local/explicit are not
+    bp = np.zeros((10, 30, 4), np.uint8)
+    bp[1:9, 1:29] = (30, 60, 200, 255)
+    bp[1:9, 5:9] = bp[1:9, 14:18] = (255, 255, 255, 255)  # glyph strokes spanning the plate height
+    ins = np.ones(bp.shape[:2], bool)
+    assert list(plate_color(bp, ins, 'local')) == [30, 60, 200, 255]
+    assert list(plate_color(bp, ins, '#1e3cc8')) == [30, 60, 200, 255] and plate_color(bp, ins, '#00000080')[3] == 128
+    assert badge_mask(bp, plate_color(bp, ins, 'local'), 48, 0)[1:9, 1:29].sum() == 2 * 4 * 8
     # patch / logo modes
     cv = np.zeros((20, 20, 4), np.uint8)
     cv[5:15, 5:15] = (9, 9, 9, 255)

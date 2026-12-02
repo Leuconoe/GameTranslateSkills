@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildAgyPrompt, buildPrompt, buildUnityPrompt, compositeRegion, cropBack, padRgba, providerCommand, unityFit }
-  from '../scripts/codex-imagegen.mjs';
+import { buildAgyPrompt, buildPrompt, buildUnityPrompt, compositeRegion, cropBack, cropBox, cropRgba, gptFit, padEdge,
+  padRgba, pasteRgba, providerCommand, unityFit } from '../scripts/codex-imagegen.mjs';
 
 test('unity fit meets the GPT-image limits and pad/crop round-trips the source', () => {
   for (const [w, h] of [[432, 88], [620, 144], [1920, 1088], [40, 40], [3000, 200]]) {
@@ -54,4 +54,28 @@ test('only the region comes from the generated image', () => {
   const out = compositeRegion(src, gen, [1, 0, 2, 1]);
   const px = (x, y) => out[(y * 4 + x) * 4];
   assert.deepEqual([px(0, 0), px(1, 0), px(2, 0), px(3, 0), px(1, 1)], [1, 9, 9, 1, 1]);
+});
+
+test('codex/agy: non-3:2 sources are edge-padded to the nearest GPT aspect and cropped back, not squashed', () => {
+  assert.deepEqual(gptFit(400, 100), { W: 400, H: 267, s: 1, x: 0, y: 83 }); // 4:1 -> 3:2
+  assert.deepEqual(gptFit(100, 100), { W: 100, H: 100, s: 1, x: 0, y: 0 });
+  assert.deepEqual(gptFit(90, 300), { W: 200, H: 300, s: 1, x: 55, y: 0 }); // tall -> 2:3
+  const img = { width: 3, height: 1, rgba: Buffer.from([1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]) };
+  const f = gptFit(3, 1);
+  const padded = padEdge(img, f);
+  assert.equal(padded.length, f.W * f.H * 4);
+  assert.deepEqual([...padded.subarray(0, 4)], [1, 2, 3, 255]); // top rows repeat the edge, no transparent band
+  const back = cropBack({ width: f.W * 2, height: f.H * 2, rgba: padEdge(img, { ...f, W: f.W * 2, H: f.H * 2 }) }, f, 3, 1);
+  assert.equal(back.length, 12);
+});
+
+test('--crop-margin sends only the grown region and pastes the result back', () => {
+  assert.deepEqual(cropBox([5, 5, 4, 2], 3, 10, 8), [2, 2, 8, 6]); // clamped to the canvas
+  const src = { width: 4, height: 3, rgba: Buffer.from(Array.from({ length: 48 }, (_, i) => i)) };
+  const c = cropRgba(src, [1, 1, 2, 2]);
+  assert.deepEqual([...c.rgba.subarray(0, 4)], [20, 21, 22, 23]);
+  const out = pasteRgba(src, Buffer.alloc(16, 200), [1, 1, 2, 2]);
+  assert.equal(out[(1 * 4 + 1) * 4], 200);
+  assert.equal(out[0], 0);
+  assert.equal(out[(2 * 4 + 3) * 4], 44);
 });

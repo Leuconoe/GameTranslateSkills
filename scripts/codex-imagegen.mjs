@@ -3,7 +3,7 @@
 // usage: node scripts/codex-imagegen.mjs --src <png> --out <png> --ja "<JA>" --ko "<KO>"
 //          [--style "<fill/outline/shadow notes>"] [--region x,y,w,h] [--receipt <jsonl>] [--attempt N]
 //          [--timeout-sec 600] [--providers codex,agy,unity] [--codex codex] [--agy <agy.exe>]
-//          [--unity unity] [--unity-model gpt-image-2-6-sunburst]
+//          [--unity unity] [--unity-model gpt-image-2-6-sunburst] [--pad edge|off] [--crop-margin PX]
 // - Providers are tried in order until one returns an image (default codex -> agy -> unity). A provider that
 //   returns no image (rate limit, login, missing tool, no spending limits) is a preflight failure, not an
 //   attempt; the next one is tried. `unity` is Unity AI via the `unity ai` CLI plugin; it spends Unity Credits
@@ -11,6 +11,10 @@
 // - Runs each provider in a bracket-free temp dir (the Codex sandbox can't start a shell under [...] paths).
 // - Resizes the result to the source canvas; with --region only that rectangle is taken from the result,
 //   every other pixel (and the source alpha outside it) is kept byte-identical.
+// - Codex/agy: a source whose aspect is not 1:1/3:2/2:3 is edge-padded to the nearest one and cropped back
+//   (--pad off = old stretch). --crop-margin PX (with --region) sends only the region grown by PX: use it for
+//   atlases, where a full-canvas redraw (Unity AI) would change the other sprites. The receipt records crop/pad
+//   and full_canvas (no --region: nothing outside the text is protected).
 // - Appends one JSON line to --receipt (provenance) and prints one JSON line. Exit 1 if no image came back
 //   (that run is not an attempt; record it as a preflight failure).
 import crypto from 'node:crypto';
@@ -63,6 +67,50 @@ export function padRgba(img, fit) {
   for (let y = 0; y < img.height * fit.s; y += 1) {
     Buffer.from(scaled.buffer, scaled.byteOffset + y * rowBytes, rowBytes).copy(out, ((fit.y + y) * fit.W + fit.x) * 4);
   }
+  return out;
+}
+
+// Codex/agy return 1024x1024, 1536x1024 or 1024x1536: a source of another aspect was squashed when resized back.
+// gptFit picks the nearest of those aspects; padEdge extends the source to it by repeating the edge pixels (no new
+// shapes for the model to "complete"), and cropBack takes the same box back from the result (s = 1).
+export function gptFit(w, h) {
+  const r = w / h;
+  const A = [1, 1.5, 2 / 3].reduce((a, b) => (Math.abs(Math.log(r / b)) < Math.abs(Math.log(r / a)) ? b : a));
+  const W = r > A ? w : Math.max(w, Math.round(h * A));
+  const H = r > A ? Math.max(h, Math.round(w / A)) : h;
+  return { W, H, s: 1, x: Math.floor((W - w) / 2), y: Math.floor((H - h) / 2) };
+}
+
+export function padEdge(img, fit) {
+  const out = Buffer.alloc(fit.W * fit.H * 4);
+  for (let y = 0; y < fit.H; y += 1) {
+    const sy = Math.min(img.height - 1, Math.max(0, y - fit.y));
+    for (let x = 0; x < fit.W; x += 1) {
+      const sx = Math.min(img.width - 1, Math.max(0, x - fit.x));
+      img.rgba.copy(out, (y * fit.W + x) * 4, (sy * img.width + sx) * 4, (sy * img.width + sx) * 4 + 4);
+    }
+  }
+  return out;
+}
+
+// --crop-margin: only the --region rectangle grown by m px (clamped to the canvas) is sent to the provider, so a
+// full-canvas redraw (Unity AI) cannot touch other sprites of an atlas; the result is pasted back at that offset.
+export function cropBox(region, margin, width, height) {
+  const [x, y, w, h] = region;
+  const x0 = Math.max(0, x - margin);
+  const y0 = Math.max(0, y - margin);
+  return [x0, y0, Math.min(width, x + w + margin) - x0, Math.min(height, y + h + margin) - y0];
+}
+
+export function cropRgba(img, [x0, y0, w, h]) {
+  const rgba = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y += 1) img.rgba.copy(rgba, y * w * 4, ((y0 + y) * img.width + x0) * 4, ((y0 + y) * img.width + x0 + w) * 4);
+  return { width: w, height: h, rgba };
+}
+
+export function pasteRgba(img, patch, [x0, y0, w, h]) {
+  const out = Buffer.from(img.rgba);
+  for (let y = 0; y < h; y += 1) patch.copy(out, ((y0 + y) * img.width + x0) * 4, y * w * 4, (y + 1) * w * 4);
   return out;
 }
 
@@ -131,23 +179,33 @@ function main() {
   const agy = option(args, 'agy') ?? DEFAULT_AGY;
   const unity = option(args, 'unity') ?? 'unity';
   const unityModel = option(args, 'unity-model') ?? 'gpt-image-2-6-sunburst';
+  const padMode = option(args, 'pad') ?? 'edge';
+  const cropMargin = option(args, 'crop-margin');
+  if (!['edge', 'off'].includes(padMode)) throw new Error('--pad must be edge or off');
+  if (cropMargin !== undefined && !region) throw new Error('--crop-margin needs --region');
 
   const srcBuf = fs.readFileSync(src);
   const srcImg = decodePngRgba(srcBuf);
-  const base = { ja, ko, style, width: srcImg.width, height: srcImg.height };
+  const crop = cropMargin !== undefined ? cropBox(region, Number(cropMargin), srcImg.width, srcImg.height) : null;
+  const sendImg = crop ? cropRgba(srcImg, crop) : srcImg; // what the provider sees
+  const gfit = gptFit(sendImg.width, sendImg.height);
+  const gpad = padMode === 'edge' && (gfit.W !== sendImg.width || gfit.H !== sendImg.height);
+  const base = { ja, ko, style, width: gpad ? gfit.W : sendImg.width, height: gpad ? gfit.H : sendImg.height };
   const tries = [];
   let work;
   let genName;
   let provider;
   let prompt;
-  const fit = unityFit(srcImg.width, srcImg.height);
+  const fit = unityFit(sendImg.width, sendImg.height);
   for (const name of providers) {
     work = fs.mkdtempSync(path.join(os.tmpdir(), `gt-imagegen-${name}-`));
-    if (name === 'unity') fs.writeFileSync(path.join(work, 'in.png'), encodePngRgba(fit.W, fit.H, padRgba(srcImg, fit)));
+    if (name === 'unity') fs.writeFileSync(path.join(work, 'in.png'), encodePngRgba(fit.W, fit.H, padRgba(sendImg, fit)));
+    else if (gpad) fs.writeFileSync(path.join(work, 'in.png'), encodePngRgba(gfit.W, gfit.H, padEdge(sendImg, gfit)));
+    else if (crop) fs.writeFileSync(path.join(work, 'in.png'), encodePngRgba(sendImg.width, sendImg.height, sendImg.rgba));
     else fs.copyFileSync(src, path.join(work, 'in.png'));
     prompt = name === 'agy' ? buildAgyPrompt(base) : name === 'unity' ? buildUnityPrompt(base) : buildPrompt(base);
     const [cmd, argv] = providerCommand(name, { prompt, work, timeoutSec, codex, agy, unity, unityModel, fit,
-      background: hasAlpha(srcImg) ? 'transparent' : 'opaque' });
+      background: hasAlpha(sendImg) ? 'transparent' : 'opaque' });
     // unity's --wait covers polling only; leave room for its upload and download.
     const killAfter = (timeoutSec + (name === 'unity' ? 600 : 0)) * 1000;
     const run = spawnSync(cmd, argv, { cwd: work, encoding: 'utf8', timeout: killAfter, windowsHide: true });
@@ -157,15 +215,20 @@ function main() {
     if (genName) { provider = name; break; }
   }
   const record = { time: new Date().toISOString(), src, src_sha256: sha256(srcBuf), ja, ko, style, region,
+    crop, pad: gpad ? [gfit.W, gfit.H] : null, full_canvas: !region,
     attempt, providers, provider, prompt, tries, work };
   if (!genName) {
     record.result = 'no-image (preflight failure on every provider, not counted as an attempt)';
   } else {
     const genBuf = fs.readFileSync(path.join(work, genName));
     const gen = decodePngRgba(genBuf);
-    let rgba = provider === 'unity' ? cropBack(gen, fit, srcImg.width, srcImg.height)
-      : gen.width === srcImg.width && gen.height === srcImg.height ? Buffer.from(gen.rgba)
-        : Buffer.from(resizeRgbaBilinear(gen.rgba, gen.width, gen.height, srcImg.width, srcImg.height));
+    const sw = sendImg.width;
+    const sh = sendImg.height;
+    let rgba = provider === 'unity' ? cropBack(gen, fit, sw, sh)
+      : gpad ? cropBack(gen, gfit, sw, sh)
+        : gen.width === sw && gen.height === sh ? Buffer.from(gen.rgba)
+          : Buffer.from(resizeRgbaBilinear(gen.rgba, gen.width, gen.height, sw, sh));
+    if (crop) rgba = pasteRgba(srcImg, rgba, crop);
     if (region) rgba = compositeRegion(srcImg, rgba, region);
     const outBuf = encodePngRgba(srcImg.width, srcImg.height, rgba);
     fs.mkdirSync(path.dirname(out), { recursive: true });

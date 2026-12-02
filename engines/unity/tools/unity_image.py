@@ -283,7 +283,7 @@ def dump(fk, rx):
     env, _ = load(fk)
     n = 0
     for k, (o, d) in sorted(textures(env, fk).items()):
-        if re.search(rx, k):
+        if re.search(rx, k) and d.m_Width and d.m_Height:  # 0x0 placeholders (e.g. a dynamic "Font Texture") skipped
             Image.fromarray(decode(d)).save(os.path.join(od, safe(k) + '.png'))
             n += 1
     print('dump', fk, n, od)
@@ -557,12 +557,22 @@ def badge_mask(sub, bgc, thr, dilate=1):
 
 def row_fill(sub, mask, bgc):
     """erase=row: masked pixels take the per-channel median of the unmasked pixels of the same row (scanline/stripe
-    plates keep their stripes; inpaint smears them into blotches). A row with no plate pixel takes bgc."""
+    plates keep their stripes; inpaint smears them into blotches). A row with no plate pixel takes the plate median
+    interpolated between the nearest rows that have one (bgc only when no row has any): a border median can be the
+    transparent/black outside of the plate and would leave black blocks."""
+    med = {yy: np.median(sub[yy][~mask[yy]], axis=0) for yy in range(sub.shape[0]) if (~mask[yy]).any()}
+    ks = sorted(med)
     for yy in range(sub.shape[0]):
         m = mask[yy]
-        if m.any():
-            keep = sub[yy][~m]
-            sub[yy][m] = (np.median(keep, axis=0) if len(keep) else bgc).astype(np.uint8)
+        if not m.any():
+            continue
+        if yy in med:
+            v = med[yy]
+        elif ks:
+            v = np.array([np.interp(yy, ks, [med[k][c] for k in ks]) for c in range(sub.shape[2])])
+        else:
+            v = bgc
+        sub[yy][m] = np.asarray(v).astype(np.uint8)  # truncation, as before
 
 
 def apply_row(a, r, box, it, fonts):
@@ -1076,6 +1086,14 @@ def selftest():
     st[mk] = (255, 255, 255, 255)
     row_fill(st, mk, np.array([0, 0, 0, 255]))
     assert (st[1, 2] == (90, 90, 90, 255)).all() and (st[2, 3] == (20, 20, 20, 255)).all()
+    gc = np.zeros((2, 5, 4), np.uint8)  # erase=col on a horizontal gradient: fully masked column 2 interpolates
+    gc[:, :, 3] = 255
+    gc[:, :, 0] = [[0, 50, 255, 150, 200]] * 2
+    mc = np.zeros((2, 5), bool)
+    mc[:, 1:3] = True
+    mc[1, 1] = False
+    row_fill(gc.transpose(1, 0, 2), mc.T, np.array([0, 0, 0, 0]))
+    assert gc[0, 2, 0] == 100 and gc[0, 2, 3] == 255 and gc[0, 1, 0] == 50, gc[..., 0]
     # Switch ASTC 4x4 512x256, 10 mips, 8 GOBs/block: level offsets as stored in a real m_PlatformBlob
     offs = [0, 0x20000, 0x28000, 0x2A000, 0x2A800, 0x2AC00, 0x2AE00, 0x2B000, 0x2B200, 0x2B400]
     blob = bytes(16) + b''.join(o.to_bytes(4, 'little') for o in offs)

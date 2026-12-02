@@ -60,6 +60,7 @@ validator의 1~2회 imagegen 또는 별도 schema 6 typeset 분기를 사용한�
    허용한다. 영역 밖 decoded RGBA는 diff 0이고 source/candidate anchor와 atlas rect가 exact여야
    한다. `Issues: 0`이 아니면 `BLOCKED`다.
 6. **후보별 시각·문자 전수 검사**를 수행한다. 각 attempt의 before/after를 열어 다음을 판정한다.
+   대조표·좌표 격자 미리보기는 공용 `scripts/image/image_preview.py sheet|view`로 만든다(타이틀용 임시 스크립트 금지).
    - 원문 glyph·외곽선·그림자·발광·안티앨리어싱 흔적 완전 제거와 no-overlay
    - 정확한 한글, 오탈자·추가 문자·중복 렌더링 없음
    - 원본 분위기, 서체 인상·굵기·획 끝·크기, 색/그라데이션, 외곽선/그림자/발광,

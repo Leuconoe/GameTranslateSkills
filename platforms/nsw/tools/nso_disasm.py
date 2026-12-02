@@ -1,5 +1,5 @@
 """Disassemble an NSW exefs NSO (`main`) at module RVAs (AArch64; A32 modules use ARM mode). Segments are
-lz4-decompressed by nso_strings.Nso. Needs capstone (E:\\NSW\\_tools\\.venv).
+lz4-decompressed by nso_strings.Nso. Needs capstone (workspace _tools/.venv).
 
   python -I nso_disasm.py <main> <rva> [<rva> ...] [-n COUNT] [--ret]
       rva: hex (0x1BB18A0) or decimal; -n = max instructions per rva (default 200);

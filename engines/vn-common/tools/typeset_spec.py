@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """typeset_spec.py - spec-driven baked-text replacement on a decoded RGBA texture (GameTranslateSkills shared tool).
 
-  python -I typeset_spec.py run <src.png> <spec.tsv> <out.png> [--proof proof.png] [--report report.json]
+  python -I typeset_spec.py run <src.png> <spec.tsv> <out.png> [--proof proof.png] [--report report.json] [--force]
+                                                  (--force overwrites an existing out.png; default refuses)
   python -I typeset_spec.py grid <src.png> <out.jpg> [step=50] [x0,y0,x1,y1] [scale]   coordinate grid view for authoring
   python -I typeset_spec.py clusters <src.png> x0,y0,x1,y1 [detect] [thr|-] [gap]  ink clusters (word boxes) in a box
   python -I typeset_spec.py batch <IT> [key ...]   every <IT>/typeset/specs/<key>.tsv on <IT>/source_png/<key>.png ->
@@ -30,6 +31,9 @@ Spec TSV (header row required; `#` lines ignored). One row = one source-text reg
                 | copy:<png> (masked pixels restored from the clean twin texture) | inpaintx[:N] (inpaint that also masks detector hits up to N px (default 2*pad+6) outside the roi, so
                 text continuing past the roi edge - a neighbouring row's run, a tilted line - is never sampled as fill;
                 only pixels inside the roi are written)
+                | colfill (per-column interpolation from clean pixels above/below: vertical gradients/stripes)
+                | period[:DX] (copy from the same row at x +- k*DX: horizontally repeating button patterns that rowfill
+                flattens; DX omitted = estimated); both fall back to inpaint where no clean source exists
   pad           erase/mask growth px (covers AA, outline, glow)
   align valign  c|l|r  c|t|b   relative to the detected source-text bbox (anchor); text always stays inside the roi
   squeeze       min horizontal scale (default 0.8)
@@ -46,6 +50,9 @@ Spec TSV (header row required; `#` lines ignored). One row = one source-text reg
                 and `pad` must cover the halo) | '-'. The halo is drawn only inside the roi
   fill2         optional second fill colour for the lower half of the text block (two-tone header lettering)
   shadow        optional offset copy under the text: '#rrggbb[aa]:dx:dy' (drop shadow / offset highlight)
+  residue       optional residual-check relaxations joined by '+': N (allowed residual px), x0,y0,x1,y1 (exclude
+                box: a button highlight or art overlapping the roi that the detector also hits), <png> (exclude mask,
+                texture-sized, non-black opaque = excluded). The report keeps residual_px and adds residual_counted/_tol
 Report: per row the detected bbox, erase box, residual (detector hits left inside the erased box), font size used,
 squeeze, colours, fit; the run fails (exit 1) on overflow or residual > 0 unless the row has detect=all / erase=none.
 """
@@ -168,6 +175,88 @@ def _inpaint_ext(a, roi, how, thr, pad, margin):
     a[sel, 3] = al[sel]
 
 
+def _pattern_erase(a, roi, m, how):
+    """pattern-preserving fills of mask m inside roi (both keep a button's background structure that rowfill flattens):
+    colfill        per column, interpolate between the clean pixels above/below (vertical gradients, vertical stripes)
+    period[:DX]    copy each masked pixel from the nearest clean pixel of the same row at x +- k*DX (horizontally
+                   repeating hatching/dots/stripes); DX omitted = estimated from the clean pixels of the roi
+    Pixels with no clean source (a fully masked column / no clean period copy) fall back to Telea inpaint."""
+    import cv2
+    x0, y0, x1, y1 = roi
+    s = a[y0:y1, x0:x1]
+    mm = m[y0:y1, x0:x1].copy()
+    h, w = mm.shape
+    out = s.astype(float)
+    if how == 'colfill':
+        ys = np.arange(h)
+        for x in np.flatnonzero(mm.any(0)):
+            ok = ~mm[:, x]
+            if ok.any():
+                for c in range(4):
+                    out[mm[:, x], x, c] = np.interp(ys[mm[:, x]], ys[ok], out[ok, x, c])
+                mm[:, x] = False
+    else:
+        d = int(how[7:]) if how[6:7] == ':' else _period(s, mm)
+        src = mm.copy()
+        for k in range(1, w // d + 1):
+            for sx in (-k * d, k * d):
+                ys, xs = np.nonzero(mm)
+                if not len(ys):
+                    break
+                xx = xs + sx
+                ok = (xx >= 0) & (xx < w)
+                ok[ok] = ~src[ys[ok], xx[ok]]
+                out[ys[ok], xs[ok]] = s[ys[ok], xx[ok]]
+                mm[ys[ok], xs[ok]] = False
+    a[y0:y1, x0:x1] = np.clip(out + .5, 0, 255).astype(np.uint8)
+    if mm.any():  # leftovers: no clean source in the column / at any period offset
+        full = np.zeros(a.shape[:2], np.uint8)
+        full[y0:y1, x0:x1] = mm
+        rgb = cv2.inpaint(np.ascontiguousarray(a[..., :3]), full, 4, cv2.INPAINT_TELEA)
+        al = cv2.inpaint(np.ascontiguousarray(a[..., 3]), full, 4, cv2.INPAINT_TELEA)
+        sel = full.astype(bool)
+        a[sel, :3], a[sel, 3] = rgb[sel], al[sel]
+
+
+def _period(s, m):
+    """horizontal repeat (px) of the clean pixels: the smallest shift whose mean luma difference is within 10% of the
+    best shift (multiples of the period score the same; a flat plate gives 2)"""
+    g = s[..., :3].astype(float).mean(2)
+    errs = {}
+    for d in range(2, max(3, s.shape[1] // 2 + 1)):
+        ok = ~m[:, :-d] & ~m[:, d:]
+        if ok.sum() >= 16:
+            errs[d] = np.abs(g[:, :-d] - g[:, d:])[ok].mean()
+    if not errs:
+        raise SystemExit('erase period: too few clean pixels to estimate the repeat; give period:DX')
+    best = min(errs.values())
+    return min(d for d, e in errs.items() if e <= best * 1.1 + 0.5)
+
+
+def _residue(spec, shape):
+    """residue column -> (tolerance px, exclude mask or None). Tokens joined by '+': an integer = allowed residual
+    px; 'x0,y0,x1,y1' = exclude box (button highlight / art overlapping the roi); '<png>' = exclude mask (alpha > 0 or
+    any non-black pixel, same size as the texture)."""
+    tol, ex = 0, None
+    for t in (spec or '').split('+'):
+        t = t.strip()
+        if t in ('', '-'):
+            continue
+        if t.isdigit():
+            tol = int(t)
+            continue
+        ex = np.zeros(shape, bool) if ex is None else ex
+        if re.fullmatch(r'\d+,\d+,\d+,\d+', t):
+            bx0, by0, bx1, by1 = map(int, t.split(','))
+            ex[by0:by1, bx0:bx1] = True
+        else:
+            r = _ref(t)
+            if r.shape[:2] != shape:
+                raise SystemExit(f'residue mask {t}: size {r.shape[1]}x{r.shape[0]} != texture {shape[1]}x{shape[0]}')
+            ex |= (r[..., 3] > 0) & (r[..., :3].max(2) > 0)
+    return tol, ex
+
+
 RICH = re.compile(r'\{(#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)?(?:\*([0-9.]+))?(?:([_=])(#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)?)?\}'
                   r'(.*?)\{/\}')
 
@@ -274,6 +363,8 @@ def apply(a, rows):
             a[m] = 0
         elif er.startswith('inpaintx'):
             _inpaint_ext(a, roi, det, thr, pad, int(er[9:]) if er[8:9] == ':' else 2 * pad + 6)
+        elif er == 'colfill' or er == 'period' or er.startswith('period:'):
+            _pattern_erase(a, roi, _mask(a, roi, det, thr, pad), er)
         elif er != 'none':
             R.erase(a, raw, roi, er, pad)
         if er not in ('none', 'clear') and 'all' not in det.split('+'):
@@ -281,8 +372,13 @@ def apply(a, rows):
             if 'inner' in det.split('@')[1:]:  # erasing can split an edge-touching shape (burnt / torn paper border)
                 import cv2  # into new inner pieces: only hits inside the erased mask are residual text
                 left &= cv2.dilate(raw.astype(np.uint8), np.ones((2 * pad + 1, 2 * pad + 1), np.uint8)).astype(bool)
-            r['residual_px'] = int((left & _mask(a, roi, 'all', None, 0)).sum()) if er == 'maskclear' and det == 'alpha' \
-                else int(left.sum())
+            if er == 'maskclear' and det == 'alpha':
+                left &= _mask(a, roi, 'all', None, 0)
+            r['residual_px'] = int(left.sum())
+            if (g.get('residue') or '-').strip() != '-':  # tolerance / exclude areas (highlights, overlapping art)
+                tol, ex = _residue(g['residue'], a.shape[:2])
+                cnt = int((left & ~ex).sum()) if ex is not None else r['residual_px']
+                r.update(residual_counted=cnt, residual_tol=tol, residual_fail=cnt > tol)
         else:
             r['residual_px'] = 0
         ko = g['ko']
@@ -394,14 +490,14 @@ def _place_clip(a, img, roi, box, align='c', valign='c'):
     return x, y
 
 
-def run(src, spec, out, proof=None, report=None):
+def run(src, spec, out, proof=None, report=None, force=False):
     from PIL import Image
+    if Path(out).exists() and not force:  # before the work: a re-run without --force fails fast
+        raise SystemExit(f'refuse: {out} exists (use --force to overwrite)')
     a0 = np.array(Image.open(src).convert('RGBA'))
     a = a0.copy()
     rows = load_spec(spec)
     rep = apply(a, rows)
-    if Path(out).exists():
-        raise SystemExit(f'refuse: {out} exists')
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(a, 'RGBA').save(out)
     fonts = {g['font']: hashlib.sha256(Path(_font(g['font']).partition('#')[0]).read_bytes()).hexdigest() for g in rows if g['ko']}
@@ -409,7 +505,7 @@ def run(src, spec, out, proof=None, report=None):
     for g in rows:
         union[int(g['y0']):int(g['y1']), int(g['x0']):int(g['x1'])] = True
     outside = int(((a != a0).any(2) & ~union).sum())
-    bad = [r for r in rep if r['residual_px']]
+    bad = [r for r in rep if r.get('residual_fail', r['residual_px'])]
     res = dict(src=str(src), spec=str(spec), out=str(out), rows=rep, fonts=fonts, changed_outside_roi_px=outside,
                residual_rows=[r['row'] for r in bad], src_sha256=hashlib.sha256(Path(src).read_bytes()).hexdigest(),
                out_sha256=hashlib.sha256(Path(out).read_bytes()).hexdigest())
@@ -638,6 +734,45 @@ def selftest():
         blue = np.nonzero(((pl[..., 2] > 200) & (pl[..., 0] < 60)).any(1))[0]
         assert len(red) and len(blue) and red.mean() < blue.mean() and (pl[..., :3].min(2) > 230).sum() > 50, rep[0]
         assert (pl[:5] == (40, 80, 40, 255)).all() and (pl[55:] == (40, 80, 40, 255)).all()  # nothing outside the roi
+    # pattern-preserving erase: vertical stripes (period 4) and a vertical gradient survive; rowfill would flatten them
+    sp = np.full((12, 40, 4), 255, np.uint8)
+    sp[:, ::4, :3] = 100
+    sp[..., 1] = (np.arange(12) * 10)[:, None]  # plus a vertical gradient in G
+    ink = np.zeros(sp.shape[:2], bool)
+    ink[4:8, 10:22] = True
+    assert _period(sp, ink) == 4
+    for how in ('period', 'period:4', 'colfill'):
+        pp = sp.copy()
+        pp[ink, :3] = 0
+        _pattern_erase(pp, (0, 0, 40, 12), ink, how)
+        assert np.abs(pp.astype(int) - sp).max() <= 1, how
+    row = dict(x0='0', y0='0', x1='40', y1='12', ko='', font='-', size='9', fill='-', stroke='-', stroke_w='0',
+               detect='rgb:#000000:10', thr='-', erase='colfill', pad='0', align='c', valign='c')
+    pp = sp.copy()
+    pp[ink, :3] = 0
+    pp[0, 30:33, :3] = 0  # ink on the roi's top row: colfill extrapolates from the clean pixels below
+    assert apply(pp.copy(), [row])[0]['residual_px'] == 0
+    pp[:, 36, :3] = 0  # a full-height dark line (overlapping art): the residue exclusions below are tested on it
+    keep = pp.copy()
+    r0 = apply(pp, [dict(row, erase='none', detect='rgb:#000000:10')])[0]
+    assert r0['residual_px'] == 0  # erase=none is never checked
+    r1 = apply(keep.copy(), [dict(row, erase='flat:#000000ff')])[0]  # an erase that leaves the ink: residual counted
+    assert r1['residual_px'] > 0 and 'residual_fail' not in r1
+    r2 = apply(keep.copy(), [dict(row, erase='flat:#000000ff', residue='0,0,40,12')])[0]
+    assert r2['residual_counted'] == 0 and not r2['residual_fail']
+    r3 = apply(keep.copy(), [dict(row, erase='flat:#000000ff', residue='3+0,0,40,8')])[0]
+    assert r3['residual_tol'] == 3 and r3['residual_counted'] == 4 and r3['residual_fail']
+    with tempfile.TemporaryDirectory() as d:
+        src, spec, out = Path(d) / 's.png', Path(d) / 's.tsv', Path(d) / 'o.png'
+        Image.fromarray(keep, 'RGBA').save(src)
+        spec.write_text('\t'.join(row) + '\n' + '\t'.join(dict(row, erase='period').values()) + '\n', encoding='utf-8')
+        run(src, spec, out)
+        try:
+            run(src, spec, out)
+            raise AssertionError('existing output must be refused')
+        except SystemExit:
+            pass
+        run(src, spec, out, force=True)
     print('typeset_spec selftest OK')
 
 
@@ -648,6 +783,9 @@ if __name__ == '__main__':
     elif a[0] == 'run':
         kw = {}
         rest = a[1:]
+        if '--force' in rest:
+            rest.remove('--force')
+            kw['force'] = True
         for opt in ('--proof', '--report'):
             if opt in rest:
                 i = rest.index(opt)

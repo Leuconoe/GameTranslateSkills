@@ -141,12 +141,15 @@ npm run project:cleanup -- --project-root "<프로젝트 루트>" --review-archi
   옛 빌드 ZIP, 최종 ZIP과 SHA-256이 같은 작업 사본. 해시가 다른 ZIP은 용도를 확인하기 전에는 남긴다.
 - **원본 압축본**(NSP/XCI를 담은 zip·z01·7z·rar): 풀린 NSP/XCI의 CRC-32가 압축 엔트리 CRC(`unzip -v`, 7-Zip
   `l -slt`)와 같을 때만 지운다. 분할 압축은 조각 전부를 함께 지운다.
+- **툴 사본**(타이틀 안의 에뮬레이터 빌드·zip, venv·런타임, 추출 툴 배포본, 공용 스크립트 복사본): 원본이 워크스페이스
+  `_tools/`나 이 저장소에 있고(해시·버전 확인) `HANDOFF.md`에 "꼭 필요" 사유가 없으면 지운다. 타이틀 전용으로 패치한
+  빌드처럼 원본이 없는 것은 남기고 목록으로 보고한다.
 - **절대 지우지 않음**: NSP/XCI/NSZ 자체(유일한 사본일 수 있음), 보호 타이틀·다른 작업자가 맡은 타이틀, active Eden load
   트리, 번역 원본·manifest·QA/cleanup 증거.
-- **기록**: 지운 목록(경로·크기·SHA-256 또는 CRC·사유)을 `<workspace>/_tools/_archive/<YYYYMMDD>/CLEANUP_DELETED_<title>.tsv`에
+- **기록**: 지운 목록(경로·크기·SHA-256 또는 CRC·사유)을 `<titles root>/_manage/CLEANUP_DELETED_<title>-<YYYYMMDD>.tsv`에
   UTF-8로 쓴다(Python은 `PYTHONIOENCODING=utf-8`; cp949 콘솔 출력을 리다이렉트하면 다시 읽을 수 없다). 확보 용량을
   보고한다.
-- 작업 파일 일반 규칙(삭제 대신 `superseded/`)은 그대로다. 이 절은 릴리스 ZIP·원본 압축본에만 해당한다.
+- 작업 파일 일반 규칙(삭제 대신 `superseded/`)은 그대로다. 이 절은 릴리스 ZIP·원본 압축본·툴 사본에만 해당한다.
 
 ## 완료 기준
 

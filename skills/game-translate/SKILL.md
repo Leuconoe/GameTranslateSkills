@@ -37,6 +37,10 @@ description: "Orchestrate a fail-closed Korean game-localization workflow across
 - 엔진 포맷 도구(아카이브·폰트·이미지 코덱)는 처음에는 타이틀 `90_tools/`에 둘 수 있다. 두 번째 타이틀에서 쓰게 되면
   복사하지 말고 `engines/<engine>/tools/`로 옮겨 공용화한다.
 - 코디네이터 브리프에는 공용 도구 이름과 명령만 넘긴다. 다른 타이틀의 스크립트 경로를 복사 원본으로 주지 않는다.
+- 툴 사본을 타이틀 안에 두지 않는다. 에뮬레이터 빌드·zip, Python venv·런타임, 추출 툴 배포본(hactool·nstool·
+  UABEA·AssetStudio 등), 공용 스크립트 복사본은 원본 위치(워크스페이스 `_tools/`, 이 저장소)에서 경로로 실행한다.
+  꼭 필요한 경우(타이틀 전용으로 패치한 빌드가 런타임 증거인 경우 등)에만 사본을 두고, 이유·원본 경로·SHA-256을
+  타이틀 `HANDOFF.md`에 적는다. 그 필요가 끝나면(릴리스 후) 정리 대상이다.
 
 ## 0. 환경과 안전
 

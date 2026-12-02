@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { flag, option, parseArgs, requiredOption } from './lib/args.mjs';
 import { artifactIndexHeader, artifactLayoutDirectories } from './lib/project-artifacts.mjs';
+import { registryFile } from './check-game-registry.mjs';
 import { ensureReleaseRoot } from './lib/nsw-release-zip.mjs';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -197,7 +198,7 @@ async function main() {
     }
   }
 
-  const registryPath = path.join(titlesRoot, 'GAME_REGISTRY.tsv');
+  const registryPath = registryFile(titlesRoot);
   if (await fs.access(registryPath).then(() => true).catch(() => false)) {
     const rows = (await fs.readFile(registryPath, 'utf8')).split(/\r?\n/).filter(Boolean);
     if (rows.length > 1) {

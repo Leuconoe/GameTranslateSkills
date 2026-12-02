@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { stateOf } from './check-game-registry.mjs';
+import { registryFile, stateOf } from './check-game-registry.mjs';
 import { cachedSha256 } from './lib/hash-cache.mjs';
 import { flag, option, parseArgs, requiredOption } from './lib/args.mjs';
 
@@ -69,7 +69,7 @@ export async function titleStatus(root, row, { hash = true } = {}) {
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = parseArgs(process.argv.slice(2));
   const root = path.resolve(option(args, 'titles-root') ?? process.env.GT_TITLES_ROOT ?? requiredOption(args, 'titles-root'));
-  const lines = read(path.join(root, 'GAME_REGISTRY.tsv')).split(/\r?\n/).filter(Boolean);
+  const lines = read(registryFile(root)).split(/\r?\n/).filter(Boolean);
   const hdr = lines[0].split('\t');
   const rows = lines.slice(1).map((l) => Object.fromEntries(l.split('\t').map((v, i) => [hdr[i], v.trim()])));
   const zone = option(args, 'zone');

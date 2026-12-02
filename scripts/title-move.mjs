@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkRegistry, stateOf, ZONES } from './check-game-registry.mjs';
+import { checkRegistry, registryFile, stateOf, ZONES } from './check-game-registry.mjs';
 import { flag, option, parseArgs, requiredOption } from './lib/args.mjs';
 
 export function reparsePoints(dir, limit = 20) {
@@ -27,7 +27,7 @@ export function reparsePoints(dir, limit = 20) {
 
 export function moveTitle({ root, tid, to, status, dryRun = false }) {
   if (!(to in ZONES)) throw new Error(`--to must be one of ${Object.keys(ZONES).join(', ')}`);
-  const regFile = path.join(root, 'GAME_REGISTRY.tsv');
+  const regFile = registryFile(root);
   const raw = fs.readFileSync(regFile, 'utf8');
   const bom = raw.startsWith('﻿');
   const lines = raw.replace(/^﻿/, '').split(/\r?\n/);

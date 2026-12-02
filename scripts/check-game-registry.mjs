@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// Registry lives in <titles-root>/_manage/ (2026-12-02); falls back to the legacy root file.
+export const registryFile = (root) => { const m = path.join(root, '_manage', 'GAME_REGISTRY.tsv'); return fs.existsSync(m) ? m : path.join(root, 'GAME_REGISTRY.tsv'); };
 export const ZONES = { _complete: ['complete'], _archive: ['complete'], _waitng: ['waiting', 'registered', 'blocked'], _hold: ['waiting', 'registered', 'blocked'], _working: null };
 const TERMINAL = new Set(['complete', 'removed']);
 const REQUIRED = ['game_name', 'base_title_id', 'update_title_id', 'release_folder', 'project_path', 'engine_or_format', 'status'];
@@ -34,7 +36,7 @@ function titleFolders(root) {
 export function checkRegistry(root) {
   const errors = [];
   const warnings = [];
-  const file = path.join(root, 'GAME_REGISTRY.tsv');
+  const file = registryFile(root);
   const lines = fs.readFileSync(file, 'utf8').replace(/^﻿/, '').split(/\r?\n/).filter(Boolean);
   const header = lines[0].split('\t');
   for (const c of REQUIRED) if (!header.includes(c)) errors.push(`header: missing column ${c}`);

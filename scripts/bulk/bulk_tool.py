@@ -95,7 +95,8 @@ QUOTES = '「」『』“”‘’"'
 APOS = re.compile(r'(?<=[A-Za-z0-9가-힣])’(?=[A-Za-z가-힣])|(?<=[A-Za-z]s)’(?=[\s,.!?;:]|$)')  # N30’s, Euros’  # word-internal apostrophe, not counted as a quote
 ESC = re.compile(r'\\\\|\\.')
 GEN = ('PZ_dupfill.tsv', 'PZ_tm.tsv')  # dupfill's own outputs (not donors)
-RUBY = re.compile(r'<ruby=[^<>]*>|</ruby>|\[ruby=[^\[\]]*\]|\[/ruby\]|\{ruby:([^{}|:]*)(?:[|:][^{}]*)?\}|@r([^@]*)@[^@]*@|#R\([^()]*\)|#Ruby\[([^,\]]*),[^\]]*\]')  # rrlib: #R(reading)base; Otomate: #Ruby[base,reading]
+RUBY = re.compile(r'<ruby=[^<>]*>|</ruby>|\[ruby=[^\[\]]*\]|\[/ruby\]|\{ruby:([^{}|:]*)(?:[|:][^{}]*)?\}|@r([^@]*)@[^@]*@|#R\([^()]*\)|#Ruby\[([^,\]]*),[^\]]*\]'
+                  r"|\[([^\x00-\x7f\[\]'\n]+)'[^\x00-\x7f\[\]'\n]+\]")  # rrlib: #R(reading)base; Otomate: #Ruby[base,reading]; KAG-JSON [base'reading] (non-ASCII only)
 NAME_KIND = re.compile(r'speaker|name|chara', re.I)
 KOPOL = re.compile(r'(요|니다|니까|죠|세요)[!?~.…―\s」』）)]*$')
 # 을(를) 이(가) 은(는) 과(와) (으)로 (either order): a josa fallback, not a bracket pair
@@ -258,7 +259,7 @@ def balanced(s, o, c):
 
 def unruby(s):
     """drop ruby markup, keep the base text (no ruby in Korean)."""
-    return RUBY.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or '', s)
+    return RUBY.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or m.group(4) or '', s)
 
 
 def check_row(ja, ko, kd='', maxw=0, tok=None):
@@ -1192,6 +1193,8 @@ def selftest():
     assert check_row('#R(はら)孕んで', '#R(배)임신해서') != []              # ruby left in Korean
     assert check_row('（#Ruby[橙華,とうか]の会）', '（등화회）') == []        # Otomate ruby dropped in Korean
     assert check_row('#Ruby[橙華,とうか]', '#Ruby[등화,등화]') != []        # Otomate ruby left in Korean
+    assert check_row("[本気'マジ]だ", '진심이다') == [] and check_row("[本気'マジ]", "[진심'마지]") != []  # [base'reading]
+    assert unruby("[eval exp='f.a']") == "[eval exp='f.a']"                 # ASCII command with a quote is not ruby
     assert check_row('「あ」と『い』', '“가”와 ‘나’') == []
     assert check_row('「あ」', '"가') != []                             # a quote mark lost
     assert check_row('あ\\nい', '가 나') and check_row('あ<b>', '가') and check_row('あ', '가あ')

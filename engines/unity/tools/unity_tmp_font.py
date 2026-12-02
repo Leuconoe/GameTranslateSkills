@@ -233,8 +233,11 @@ def load(path, rel, rom):
     return env
 
 
+_SCOPE = None  # serialized-file name from `--asset REL:PID@NAME`: bundles whose sharedAssets reuse the same path ids
+
+
 def objs(env):
-    return {o.path_id: o for o in env.objects}
+    return {o.path_id: o for o in env.objects if _SCOPE is None or o.assets_file.name == _SCOPE}
 
 
 def asset_parts(ob, fa_pid):
@@ -392,13 +395,17 @@ def make_glyphs(srcs, cps, pad, gs, width, y0):
 
 # ---------------- build ----------------
 def parse_asset(s):
+    """REL:PID or REL:PID@NAME (NAME = the serialized file inside the bundle when path ids repeat across files)"""
+    global _SCOPE
     rel, pid = s.rsplit(':', 1)
+    pid, _, scope = pid.partition('@')
+    _SCOPE = scope or None
     return rel, int(pid)
 
 
 def parse_link(s):
     rel, pair = s.rsplit(':', 1)
-    a, b = pair.split('=')
+    a, b = pair.split('@')[0].split('=')
     return rel, int(a), int(b)
 
 
@@ -629,6 +636,10 @@ def verify_new(c, m, o0, o1, f0, f1, bad, res, links):
     res['orig_char_entries_diff'] = sum(a != b for a, b in zip(C0, C1)) + max(0, len(C0) - len(C1))
     keys = ('id', 'x', 'y', 'width', 'height', 'xOffset', 'yOffset', 'xAdvance')
     gt, ct = new_entries([{k: g[k] for k in keys} for g in m['glyphs']], m['index0'])
+    if G0:  # older 3.x layouts lack some entry fields (e.g. m_ClassDefinitionType): compare the asset's own keys
+        gt = [{k: e[k] for k in G0[0] if k in e} for e in gt]
+    if C0:
+        ct = [{k: e[k] for k in C0[0] if k in e} for e in ct]
     res['added_entries_match_meta'] = G1[len(G0):] == gt and C1[len(C0):] == ct
     u0, u1 = f0['m_UsedGlyphRects'], f1['m_UsedGlyphRects']
     res['used_rects_prefix_exact'] = u1[:len(u0)] == u0 and len(u1) - len(u0) == sum(1 for g in m['glyphs'] if g['cell_sha256'])
@@ -939,7 +950,7 @@ def main():
     ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'selftest'])
     ap.add_argument('--set', action='append', default=[], help='settings: FIELD=INT on the --asset MonoBehaviour')
     ap.add_argument('-p')
-    ap.add_argument('--asset', help='REL:PATH_ID of the TMP font asset (MonoBehaviour)')
+    ap.add_argument('--asset', help='REL:PATH_ID[@SERIALIZED_FILE] of the TMP font asset (MonoBehaviour); @NAME scopes ids in bundles whose files reuse path ids')
     ap.add_argument('--ko', action='append', default=[], help='ROLE=PATH[=SHA256] glyph source, in priority order')
     ap.add_argument('--ratio', type=float, default=0.95, help='Hangul bbox height / reference kanji height')
     ap.add_argument('--link', action='append', default=[], help='REL:FROM_PID=TO_PID fallback link to append')

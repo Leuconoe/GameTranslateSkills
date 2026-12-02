@@ -14,6 +14,10 @@ Config: <_work/TID>/30_translation/text/msgpack_dict.json
   source: language read into the manifest `ja` column; ref: language copied into `en` (reference only);
   slots: languages written by inject (the same Korean text goes to every slot; read() checks the first slot).
   token: optional runtime-markup regex for bulk_tool (TOKEN_DEFAULT otherwise).
+  ref_only: optional true -> extract also yields keys only the ref file has (e.g. lines cut from the ja script but
+  still in en) as source_file `<dir>/<ref>/<name>`, ja = en = ref text, notes `ref_only`; meant for supp-extract
+  `--files <dir>/<ref>/<name>,...` after the canonical manifest is frozen. inject adds such a key to every msgpack
+  slot (source included); a ZeroFormatter slot without the key is skipped as usual.
 Rows: source_file = `<dir>/<source>/<name>`, source_key = `<name>|<key>`; empty values are skipped. Values with real
 LF/CR/TAB are stored as 2-char escapes with notes `esc`. Every slot file must hold the same key set as the source file.
 Encoding contract (asserted by noop): inner dict = msgpack (minimal headers, insertion order), outer Lz4BlockArray =
@@ -191,6 +195,12 @@ def extract(src_root):
             text, e = cell(v)
             yield {'source_file': f"{c['dir']}/{c['source']}/{name}", 'source_key': f'{name}|{k}', 'ja': text,
                    'en': cell(ref.get(k) or '')[0], 'notes': 'msgpack_dict;file=' + name + (';esc' if e else '')}
+        if c.get('ref_only'):
+            for k, v in ref.items():
+                if k not in d and isinstance(v, str) and v.strip():
+                    text, e = cell(v)
+                    yield {'source_file': f"{c['dir']}/{c['ref']}/{name}", 'source_key': f'{name}|{k}', 'ja': text,
+                           'en': text, 'notes': 'msgpack_dict;file=' + name + ';ref_only' + (';esc' if e else '')}
 
 
 SKIPPED = []  # (slot rel, key) the last inject could not write: slot file absent, or key absent from a ZF slot
@@ -201,9 +211,11 @@ def inject(rows, src_root, out_root):
     language); a key missing from a msgpack slot is added (dict), from a ZeroFormatter slot skipped (hash table).
     Skips are listed in SKIPPED and printed as a count."""
     c = cfg_of(src_root)
-    by = {}
+    by, ref_only = {}, set()
     for r in rows:
         name, k = r['source_key'].split('|', 1)
+        if 'ref_only' in r.get('notes', '').split(';'):
+            ref_only.add((name, k))
         v = unesc(r['value']) if has_esc(r) else r['value']
         if re.search(r'[\t\r\n]', v) and not has_esc(r):
             raise SystemExit(f"refuse {r['id']}: raw control char in value {v[:40]!r}")
@@ -220,8 +232,8 @@ def inject(rows, src_root, out_root):
             meta, d = _load(src_root, c, lang, name)
             changed = False
             for k, v in by[name].items():
-                if k not in d and (lang == c['source'] or isinstance(meta, dict)):
-                    assert lang != c['source'], (rel, k)
+                if k not in d and (lang == c['source'] and (name, k) not in ref_only or isinstance(meta, dict)):
+                    assert lang != c['source'] or (name, k) in ref_only, (rel, k)
                     SKIPPED.append((rel, k))
                     continue
                 changed |= d.get(k) != v
@@ -321,6 +333,22 @@ def selftest():
             raise SystemExit('selftest: accepted non-string dictionary')
         except AssertionError:
             pass
+    import tempfile  # ref_only: en-only key -> extracted from the ref file, injected into both msgpack slots
+    with tempfile.TemporaryDirectory() as t:
+        rom = Path(t) / 'w' / 'x' / 'romfs'
+        (Path(t) / 'w' / CFG_REL).parent.mkdir(parents=True)
+        (Path(t) / 'w' / CFG_REL).write_text(json.dumps({'dir': 'T', 'source': 'ja', 'ref': 'en', 'slots': ['en', 'ja'],
+                                                          'ref_only': True}), encoding='utf-8')
+        for lang, dd in (('ja', {'a': 'あ'}), ('en', {'a': 'A', 'b': 'Bee'})):
+            (rom / 'T' / lang).mkdir(parents=True)
+            (rom / 'T' / lang / 'f').write_bytes(msgpack.packb(dd))
+        rows = list(extract(rom))
+        assert [(r['source_file'], r['ja']) for r in rows] == [('T/ja/f', 'あ'), ('T/en/f', 'Bee')], rows
+        for r in rows:
+            r['value'] = '가' + r['ja']
+        inject(rows, rom, Path(t) / 'o')
+        for lang in ('ja', 'en'):
+            assert decode((Path(t) / 'o' / 'romfs' / 'T' / lang / 'f').read_bytes())[1]['b'] == '가Bee'
     print('msgpack_dict_adapter selftest OK')
     return 0
 

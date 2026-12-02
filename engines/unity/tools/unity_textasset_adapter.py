@@ -21,6 +21,10 @@ Config: <_work/TID>/30_translation/text/textasset_table.json
   player builds whose resources.assets has no container table of its own).
   container = re.search over the TextAsset's container path (AssetBundle m_Container, or the ResourceManager path for
   data.unity3d / resources.assets). A TextAsset may belong to one source only; a source must select >= 1 asset.
+  Optional "name" = re.search over the TextAsset m_Name (for objects without a container path, e.g. resources.assets
+  dependencies). "file" may hold `*` / `?` in its last part: one source per matching file (e.g. 517 scenario bundles).
+  json options: "fields": ["*"] = every key; "slots": [0] = only that position of the values after a key (per-language
+  arrays `"Text": ["ja", "zh"]`); "speaker_field": "Command" = speaker of each row from the latest `【name】` value.
 
 Codecs (row kind = first notes field; source_key = <assets file>|<path_id>|<unit key>):
   kag   lines: `;` comment, `*` label, `[...]` / `@...` command, `【name】` / `【name/suffix】` speaker, blank, else message text.
@@ -52,7 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script 
 from ucommon import JP, UnityPy, load_env, overlay_root, read_manifest, w_atomic  # noqa: E402,F401
 
 SRC_REL = '10_extract/romfs_original'
-TOKEN = re.compile(r'\[[^\[\]\n]*\]|<[^<>]*>|\\t|%[A-Za-z_]\w*%')
+TOKEN = re.compile(r'\[[^\[\]\n]*\]|<[^<>]*>|\\[tr]|%[A-Za-z_]\w*%')  # \r: JSON `\n\r` line breaks (escape form)
 MINE = ('msg', 'name', 'choice', 'attr', 'json', 'tsv', 'rec')
 SPK = re.compile(r'【([^】/]*)((?:/[^】]*)?)】')
 SPK_LINE = re.compile(r'【([^】/]*)((?:/[^】]*)?)(?:】.*)?')  # tail after 】 (`;【x】` comment, stray char) or a missing 】 kept verbatim
@@ -69,6 +73,7 @@ def cfg_of(src_root):
     c = json.loads(p.read_text(encoding='utf-8'))
     c.setdefault('kag', {}).setdefault('attrs', {})
     c.setdefault('segments', [])
+    c['sources'] = expand_globs(c['sources'], src_root)
     for rel in c.get('container_files', ()):  # loose player build: ResourceManager lives in Data/globalgamemanagers
         f = str(Path(src_root) / rel)
         if f not in _CF:
@@ -78,6 +83,24 @@ def cfg_of(src_root):
 
 
 _CF = {}  # container_files cache: path -> {(assets file name, path_id): container}
+
+
+def expand_globs(sources, src_root):
+    """A source whose file holds `*` or `?` stands for one source per matching file (sorted; e.g. one Addressables bundle
+    per scenario). `[` is not a wildcard (bundle names may hold brackets). No match is an error."""
+    out = []
+    for s in sources:
+        f = s['file']
+        if '*' not in f and '?' not in f:
+            out.append(s)
+            continue
+        pat = re.compile('.*?'.join(re.escape(p).replace(r'\?', '.') for p in f.split('*')) + r'\Z')
+        d = Path(src_root) / Path(f).parent
+        hits = sorted(p for p in d.iterdir() if p.is_file() and pat.match(f'{Path(f).parent.as_posix()}/{p.name}'))
+        if not hits:
+            raise SystemExit(f'source file pattern {f!r} matches nothing under {src_root}')
+        out += [dict(s, file=f'{Path(f).parent.as_posix()}/{p.name}') for p in hits]
+    return out
 
 
 def containers(env, extra=None):
@@ -106,8 +129,11 @@ def selected(env, c, rel):
         if o.type.name != 'TextAsset':
             continue
         cp = cont.get((o.assets_file.name, o.path_id), '')
+        nm = None
         for si, s in enumerate(c['sources']):
-            if s['file'] == rel and re.search(s['container'], cp):
+            if s.get('name') and nm is None:
+                nm = o.peek_name() or ''
+            if s['file'] == rel and re.search(s['container'], cp) and (not s.get('name') or re.search(s['name'], nm)):
                 assert o.path_id not in seen, f'{cp}: selected by sources {seen[o.path_id]} and {si}'
                 seen[o.path_id] = si
                 hits.append((si, s, o, cp))
@@ -220,17 +246,24 @@ def kag_apply(s, attrs, edits, kinds=None):
 
 
 # ---------------- json codec ----------------
-def json_units(s, fields, xo=(), jp_only=True):
-    """[(kind 'json', key, ja, (start, end) of the literal body, raw flag | None)]."""
-    out, cnt, last = [], collections.Counter(), None
+def json_units(s, fields, xo=(), jp_only=True, slots=None, spk_field=None, spk_out=None):
+    """[(kind 'json', key, ja, (start, end) of the literal body, raw flag | None)].
+    fields '*' = every key. slots = 0-based positions of the value after its key (e.g. [0] = first element of a per-language
+    array `"Text": ["ja", "zh"]`); n in the key still counts every value of that key. spk_field: the latest value of that
+    key gives the speaker (`【name】` -> name, else '') stored in spk_out[unit key]."""
+    out, cnt, last, pos, cur = [], collections.Counter(), None, 0, ''
     for m in STR.finditer(s):
         if re.match(r'\s*:', s[m.end():m.end() + 64]):
-            last = m[1]
+            last, pos = m[1], 0
             continue
-        k = last
+        k, p = last, pos
+        pos += 1
         n = cnt[k]
         cnt[k] += 1
-        if k not in fields and k not in xo:
+        if spk_field is not None and k == spk_field:
+            sm = SPK.search(m[1])
+            cur = sm[1] if sm else ''
+        if k not in fields and k not in xo and '*' not in fields or (slots is not None and p not in slots):
             continue
         lit = m[1]
         if jp_only and not JP.search(lit):
@@ -244,6 +277,8 @@ def json_units(s, fields, xo=(), jp_only=True):
         else:
             ja = lit
         out.append(('json', f'json:{k}#{n}', ja, (m.start(1), m.end(1)), raw, k in xo))
+        if spk_out is not None:
+            spk_out[f'json:{k}#{n}'] = cur
     return out
 
 
@@ -351,7 +386,7 @@ def units_of(src, s, c, jp_only=True):
         return [(k, key, ja, loc, sp, False)
                 for k, key, ja, loc, sp in kag_units(kag_lf(s)[0], kc['attrs'], kc.get('line_kinds'))]
     if src['codec'] == 'json':
-        return json_units(s, src['fields'], src.get('extract_only_fields', ()), jp_only)
+        return json_units(s, src['fields'], src.get('extract_only_fields', ()), jp_only, src.get('slots'))
     if src['codec'] == 'tsv':
         return [u + (False,) for u in tsv_units(s, src['cols'], src.get('skip_prefix', ''), jp_only,
                                                 src.get('sep', '\t'))]
@@ -384,6 +419,9 @@ def extract(src_root):
         env = load_env(src_root / rel)
         for si, src, o, cp in selected(env, c, rel):
             seg = segment(c, cp)
+            spk = {}
+            if src['codec'] == 'json' and src.get('speaker_field'):
+                json_units(script(o), src['fields'], (), False, src.get('slots'), src['speaker_field'], spk)
             for kind, key, ja, loc, extra, xo in units_of(src, script(o), c):
                 notes = [kind, f'ta={cp}'] + ([f'seg={seg}'] if seg else [])
                 if src['codec'] == 'json' and extra:
@@ -394,6 +432,8 @@ def extract(src_root):
                      'notes': ';'.join(notes)}
                 if kind == 'msg' and extra:
                     r['speaker'] = extra
+                if spk.get(key):
+                    r['speaker'] = spk[key]
                 yield r
 
 
@@ -544,7 +584,7 @@ def probe(r, n):
     if k in ('choice', 'attr', 'tsv'):
         return f'선택{n}'
     if k == 'json':
-        return '\\n'.join(f'한글{n}' + '\\t' * ('\\t' in ln) for ln in ja.split('\\n'))
+        return '\\n'.join(f'한글{n}' + ''.join(TOKEN.findall(ln)) for ln in ja.split('\\n'))
     if k == 'rec':
         return '\\n'.join(f'한글{n}' for ln in ja.split('\\n'))
     return ja
@@ -683,6 +723,27 @@ def selftest():
             raise AssertionError(f'accepted {val!r}')
         except SystemExit:
             pass
+    # per-language arrays (Kenka Bancho Otome): slots [0] = Japanese element, '*' = any key, speaker from Command
+    la = ('[\r\n\t{\r\n\t\t"Command": "\\n【斗々丸】",\r\n\t\t"Text": [\r\n\t\t\t"「おう」\\nいくぜ",\r\n\t\t\t"「喔」"\r\n'
+          '\t\t]\r\n\t},\r\n\t{"Command": "[seladd text=\\"\\" target=*a]", "Text": ["行く", "去"]},\r\n'
+          '\t{"Command": "[bg]", "Text": []}\r\n]')
+    sp = {}
+    lu = json_units(la, ['Text'], (), True, [0], 'Command', sp)
+    assert [x[1:3] for x in lu] == [('json:Text#0', '「おう」\\nいくぜ'), ('json:Text#2', '行く')], lu
+    assert sp == {'json:Text#0': '斗々丸', 'json:Text#2': ''}, sp
+    assert json_apply(la, ['Text'], (), {x[1]: (x[2], 'i') for x in lu}) == la
+    ln = json_apply(la, ['Text'], (), {'json:Text#0': ('「응」\\n가자', 'a'), 'json:Text#2': ('간다', 'b')})
+    assert json.loads(ln)[0]['Text'] == ['「응」\n가자', '「喔」'] and json.loads(ln)[1]['Text'] == ['간다', '去'], ln
+    nm = '{\r\n\t"ひなこ": [\r\n\t\t"ひなこ",\r\n\t\t"日南子"\r\n\t],\r\n\t"player": ["player", "player"]\r\n}'
+    assert [x[1:3] for x in json_units(nm, ['*'], (), True, [0])] == [('json:ひなこ#0', 'ひなこ')]
+    assert TOKEN.findall('肩慣らし。\\n\\rいくぜ') == ['\\r']
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        (Path(td) / 'a').mkdir()
+        for nmf in ('scenario_x_1.bundle', 'scenario_x_#2.bundle', 'other.bundle'):
+            (Path(td) / 'a' / nmf).write_bytes(b'')
+        ex = expand_globs([{'file': 'a/scenario_*.bundle', 'codec': 'json'}, {'file': 'a/other.bundle'}], td)
+        assert [x['file'] for x in ex] == ['a/scenario_x_#2.bundle', 'a/scenario_x_1.bundle', 'a/other.bundle'], ex
     t = '//\tタイトル\tx\r\n0\t無\t0\r\n1\t序章\t9\r\n'
     tu = tsv_units(t, [1], '//')
     assert [x[1:3] for x in tu] == [('tsv:L1:C1', '無'), ('tsv:L2:C1', '序章')]

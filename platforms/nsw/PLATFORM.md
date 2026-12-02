@@ -102,6 +102,8 @@ Eden 또는 Ryubing을 포터블/격리 프로파일로 실행할 때는 에뮬�
                            `platforms/nsw/tools/nso_ips.py build <main> --patch ADDR:ORIG:NEW`가 원본 바이트 guard를
                            확인하고 IPS32 + JSON 보고서를 만든다. 업데이트가 있으면 업데이트의 main 기준. 사례:
                            Kirameki Nurse Diary `_work/01009F1023506000/NAME_INPUT_BYPASS_HANDOFF.md`)
+                           포맷 복원용 역어셈블: `platforms/nsw/tools/nso_disasm.py <main> <rva>... [-n N] [--ret]`
+                           (lz4 세그먼트 해제 + capstone; Il2CppDumper RVA를 그대로 사용)
   50_test/
     TEST_LOG.md
     screenshots/

@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir
-from ucommon import UnityPy  # noqa: E402
+from ucommon import UnityPy, load_env  # noqa: E402
 
 HINT = re.compile(r'logo|title|menu|btn|button|txt|text|font|caption|label|tab|window|option|config|tutorial|msg|'
                   r'word|name|date|credit|staff|ui', re.I)
@@ -29,8 +29,9 @@ def is_unity(p):
         return f.read(7) == b'UnityFS'
 
 
-def rows_of(path, rel):
-    env = UnityPy.load(str(path))
+def rows_of(path, rel, rom=None):
+    # loose player files (levelN/sharedassetsN/resources) have stripped typetrees: load_env adds the DummyDll generator
+    env = load_env(path, rel, rom) if rom else UnityPy.load(str(path))
     cont = {}
     for f in env.files.values():
         for k, v in (getattr(f, 'container', None) or {}).items():
@@ -42,7 +43,7 @@ def rows_of(path, rel):
         t = o.type.name
         if t not in KEEP:
             continue
-        d = o.read()
+        d = o.read() if t != 'MonoBehaviour' else None  # an unreadable MonoBehaviour must not drop the whole file
         name = getattr(d, 'm_Name', '') or ''
         w = h = fmt = size = note = ''
         if t == 'Texture2D':
@@ -75,7 +76,7 @@ def main(argv):
     for i, p in enumerate(files):
         rel = p.relative_to(rom).as_posix()
         try:
-            lines += ['\t'.join(str(x).replace('\t', ' ') for x in r) for r in rows_of(p, rel)]
+            lines += ['\t'.join(str(x).replace('\t', ' ') for x in r) for r in rows_of(p, rel, rom)]
         except Exception as e:  # listed, not skipped
             lines.append(f'{rel}\t\t\tERROR\t{type(e).__name__}: {str(e)[:120]}\t\t\t\t\t')
         if i % 200 == 0:

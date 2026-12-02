@@ -289,7 +289,13 @@ def extract(prj, prefix, dirs, key_fields=KEY_FIELDS, loose=(), latin=False):
     assert not any(re.search(r'[\t\r\n]', r['ja'] + r['source_key']) for r in rows)
     out = prj / '30_translation' / 'text' / 'supplement' / 'SUPP_MANIFEST.tsv'
     w_atomic(out, '\t'.join(HEADER) + '\n' + ''.join('\t'.join(r[h] for h in HEADER) + '\n' for r in rows))
-    print(f'SUPP rows={len(rows)} {dict(stats)} -> {out}')
+    # translator source like bulk_tool supp-extract: n<TAB>ja, first row of each unique (class, ja), no extract_only
+    seen, src = set(), []
+    for n, r in enumerate(rows, 1):
+        if 'extract_only' not in r['notes'].split(';') and (r['class'], r['ja']) not in seen:
+            seen.add((r['class'], r['ja'])); src.append(f"{n}\t{r['ja']}\n")
+    w_atomic(out.with_name('SUPP_SOURCE.txt'), ''.join(src))
+    print(f'SUPP rows={len(rows)} {dict(stats)} -> {out}; source {len(src)} unique -> SUPP_SOURCE.txt')
 
 
 def raw_objs(env):

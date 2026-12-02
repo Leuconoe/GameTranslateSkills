@@ -30,6 +30,8 @@ Spec columns: key status mode tex_id box also tex_id_p2 ja ko font fill bands tb
   gradient/textured plates such as parchment, where one flat colour leaves glyph-shaped patches; `row` fills each masked
   pixel with the median of its row's plate pixels, for horizontally striped/scanline plates where inpaint leaves blotches;
   `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip))
+  [clip] (badge/page: `diamond[:INSET]` limits the erase mask and the plate-colour sample to the box's inscribed
+  diamond shrunk by INSET px, for diamond name plates whose outline/outside must stay untouched; box = whole plate)
   status typeset (primary box + `also` copies; secondary uses `tex_id_p2` via LOCATE), typeset_p1 (primary only),
   typeset_p2 (secondary only, explicit box); other statuses are inventory only.
   mode sticker|rect|badge|page (erase + typeset `ko`), logo (`ko` = PNG fitted to the box content alpha bbox;
@@ -592,15 +594,22 @@ def apply_row(a, r, box, it, fonts):
         sub[mask] = 0
     elif mode in ('badge', 'page'):
         bd = np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]]).astype(int)
+        inside = np.ones(sub.shape[:2], bool)
+        if r.get('clip', '').startswith('diamond'):  # diamond plate: erase/sample only inside the inscribed diamond
+            inset = int(r['clip'].split(':')[1]) if ':' in r['clip'] else 0
+            yy, xx = np.mgrid[0:h, 0:w]
+            dd = np.abs(xx - (w - 1) / 2) / (w / 2 - inset) + np.abs(yy - (h - 1) / 2) / (h / 2 - inset)
+            inside = dd <= 1
+            bd = sub[inside & (dd > 0.97)].astype(int)
         bgc = np.median(bd, axis=0)
-        mask = badge_mask(sub, bgc, int(r.get('thr') or 48), int(r.get('dilate') or 1))
+        mask = badge_mask(sub, bgc, int(r.get('thr') or 48), int(r.get('dilate') or 1)) & inside
         fill, bands = fit_bands(sub, mask)
         if r.get('erase') == 'row':  # horizontally striped plate: each masked pixel = median of its row's plate pixels
             row_fill(sub, mask, bgc)
         elif r.get('erase') == 'col':  # horizontal gradient plate: median of the column's plate pixels (incl. alpha)
             row_fill(sub.transpose(1, 0, 2), mask.T, bgc)
         elif mode == 'page' or (r.get('erase') != 'inpaint' and not mask.all()
-                              and (np.abs(sub.astype(int) - bgc).max(axis=2) < 24)[~mask].mean() > 0.97):
+                              and (np.abs(sub.astype(int) - bgc).max(axis=2) < 24)[inside & ~mask].mean() > 0.97):
             sub[mask] = bgc.astype(np.uint8)
         else:
             m8 = mask.astype(np.uint8)

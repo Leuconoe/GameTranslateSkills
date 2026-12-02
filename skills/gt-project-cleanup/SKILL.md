@@ -148,7 +148,10 @@ npm run project:cleanup -- --project-root "<프로젝트 루트>" --review-archi
   트리, 번역 원본·manifest·QA/cleanup 증거.
 - **기록**: 지운 목록(경로·크기·SHA-256 또는 CRC·사유)을 `<titles root>/_manage/CLEANUP_DELETED_<title>-<YYYYMMDD>.tsv`에
   UTF-8로 쓴다(Python은 `PYTHONIOENCODING=utf-8`; cp949 콘솔 출력을 리다이렉트하면 다시 읽을 수 없다). 확보 용량을
-  보고한다.
+  보고한다. `_manage` TSV 로그는 공용 도우미로만 덧붙인다:
+  `python -I scripts/lib/tsv_log.py append <titles root>/_manage/<LOG>.tsv --header "<열1>\t<열2>..." --rows <rows.tsv>`
+  (새 파일은 UTF-8 BOM·CRLF·헤더, 기존 파일은 그 BOM·줄 끝을 유지하고 헤더가 다르면 거부). 콘솔 출력 리다이렉트나
+  타이틀별 기록 스크립트로 쓰지 않는다.
 - 작업 파일 일반 규칙(삭제 대신 `superseded/`)은 그대로다. 이 절은 릴리스 ZIP·원본 압축본·툴 사본에만 해당한다.
 
 ## 완료 기준

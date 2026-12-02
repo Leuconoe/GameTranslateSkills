@@ -10,7 +10,12 @@
                                --skip-missing leaves rows whose ko/ref PNG is not there yet pending (render_log.json)
     build                      changed-block splice -> <out|40_build/image_<round>>/romfs/<rel> (+IMAGE_BUILD_MANIFEST.tsv);
                                source container = <base>/romfs/<rel> when present (text/font overlay) else romfs_original;
-                               a --base without romfs/ is refused; an --out ending in romfs is not nested again
+                               a --base without romfs/ is refused; an --out ending in romfs is not nested again;
+                               --crunched-to dxt5|dxt1|rgba32 re-encodes DXT1Crunched/DXT5Crunched targets (opt-in,
+                               refused without it): whole texture encoded to the plain format, written inline
+                               (m_StreamData cleared, old crunch bytes left unreferenced in the .resS), on Switch
+                               swizzled with a recomputed m_PlatformBlob (block height [8:12], sizes) and
+                               m_IsPreProcessed=1; decoded back through UnityPy and gated on premultiplied MAE <= 6
     verify                     reload: non-target objects raw-exact, resS bytes outside target ranges exact, raw blocks
                                outside the edit set exact, decoded pixels outside edit blocks exact, headers unchanged
     noop                       codec gate: deswizzle->swizzle and untouched rewrite byte-identical for every target
@@ -955,6 +960,102 @@ def encode_crop(rgba, s_fmt):
     raise SystemExit(f'unsupported format {s_fmt}')
 
 
+CRUNCH_TO = {'dxt5': 'DXT5', 'dxt1': 'DXT1', 'rgba32': 'RGBA32'}
+SWITCH_BLOB_HEAD = (0, 32, None, 0x10007)  # u32 words 0..3 of the 92-byte Switch blob; word 2 = log2 GOBs per block
+
+
+def is_crunched(d):
+    from UnityPy.enums import TextureFormat as TF
+    return 'Crunched' in TF(d.m_TextureFormat).name
+
+
+def switch_log2_gobs(h, bh):
+    """Switch block height (log2 GOBs per block) the GPU derives for a level-0 height: rows = ceil(h / format block
+    height), log2 = count of k in 0..3 with 3*rows > 32*2**k (matched every original texture checked so far)"""
+    rows = -(-h // bh)
+    return sum(3 * rows > (32 << k) for k in range(4))
+
+
+def plain_texture(img, target, switch, head=SWITCH_BLOB_HEAD):
+    """top-down RGBA -> (TextureFormat, raw, blob bytes, log2 gobs) for a crunched texture re-encoded to a plain format
+    (one mip). Switch: block-linear swizzle + recomputed 92-byte blob [w0, w1, log2 gobs, w3, 17 mip offsets (0),
+    size, size]; elsewhere linear data and an empty blob."""
+    from UnityPy.helpers import TextureSwizzler as TS
+    from UnityPy.enums import TextureFormat as TF
+    fmt = TF[CRUNCH_TO[target]]
+    h, w = img.shape[:2]
+    bw, bh = TS.TEXTURE_FORMAT_BLOCK_SIZE_MAP[fmt]
+    if switch:
+        lg = switch_log2_gobs(h, bh)
+        # ponytail: 1-GOB blocks (lg 0) read back as linear in UnityPy, so the round trip cannot be proven; refused
+        assert lg, f'{w}x{h} {fmt.name}: too short for a provable Switch block height; try --crunched-to rgba32'
+        W, H = TS.get_padded_texture_size(w, h, bw, bh, 1 << lg)
+    else:
+        lg = 0
+        W, H = (w, h) if fmt == TF.RGBA32 else (-(-w // 4) * 4, -(-h // 4) * 4)
+    B = np.ascontiguousarray(np.pad(img[::-1], ((0, H - h), (0, W - w), (0, 0)), mode='edge'))
+    raw = bytes(encode_crop(B, fmt))
+    if not switch:
+        return fmt, raw, b'', 0
+    raw = from_linear(bytearray(raw), (fmt, fmt, bw, bh, True, 1 << lg, W, H))
+    words = [head[0], head[1], lg, head[3]] + [0] * 17 + [len(raw), len(raw)]
+    return fmt, raw, b''.join(int(v).to_bytes(4, 'little') for v in words), lg
+
+
+def decode_raw(raw, w, h, fmt, platform, blob, version=(2022, 3, 0, 0)):
+    from UnityPy.export.Texture2DConverter import parse_image_data
+    return np.asarray(parse_image_data(raw, w, h, fmt, version, platform, list(blob)).convert('RGBA'))
+
+
+def premul_mae(a, b):
+    def pm(x):
+        return x[:, :, :3].astype(float) * x[:, :, 3:4] / 255.0
+    return float(np.abs(pm(a) - pm(b)).mean())
+
+
+CRUNCH_MAE = 6.0  # premultiplied mean abs error gate for the re-encoded texture vs the edited PNG
+
+
+def switch_blob_head(env):
+    """words 0,1,3 from a swizzled sibling texture's 92-byte blob (same build); default layout when none; another blob
+    length is an unknown layout and refused"""
+    for o in env.objects:
+        if o.type.name == 'Texture2D':
+            b = bytes(o.read().m_PlatformBlob or b'')
+            if b:
+                assert len(b) == 92, f'unknown Switch m_PlatformBlob layout ({len(b)} bytes); crunched conversion refused'
+                w = [int.from_bytes(b[i:i + 4], 'little') for i in (0, 4, 12)]
+                return (w[0], w[1], None, w[2])
+    return SWITCH_BLOB_HEAD
+
+
+def convert_crunched(env, o, d, tid, png, target):
+    """crunched texture -> plain format written inline (m_StreamData cleared, the old crunch bytes stay unreferenced
+    in the .resS so no other offset moves); decoded back through UnityPy and gated on CRUNCH_MAE"""
+    from UnityPy.enums import TextureFormat as TF, BuildTarget
+    src = TF(d.m_TextureFormat).name
+    assert target, (f'{tid}: {src} cannot be spliced in place; rerun build with --crunched-to dxt5 (or dxt1/rgba32) '
+                    'to re-encode it to a plain format')
+    assert target in CRUNCH_TO, ('--crunched-to', target, sorted(CRUNCH_TO))
+    assert not (target == 'dxt1' and src.startswith('DXT5')), f'{tid}: dxt1 would drop the alpha of {src}'
+    assert int(getattr(d, 'm_MipCount', 1) or 1) <= 1, f'{tid}: crunched texture with mips: conversion not supported'
+    new = np.asarray(Image.open(png).convert('RGBA'))
+    switch = o.platform == BuildTarget.Switch
+    fmt, raw, blob, lg = plain_texture(new, target, switch, switch_blob_head(env) if switch else SWITCH_BLOB_HEAD)
+    back = decode_raw(raw, d.m_Width, d.m_Height, fmt, o.platform, blob)
+    err = premul_mae(back, new)
+    assert err <= CRUNCH_MAE, f'{tid}: re-encoded {fmt.name} differs from the edited PNG (premul MAE {err:.2f})'
+    old_raw = get_raw(env, o, d)[0]
+    t = o.read_typetree()
+    t.update({'m_TextureFormat': int(fmt), 'm_CompleteImageSize': len(raw), 'image data': raw,
+              'm_PlatformBlob': list(blob), 'm_StreamData': dict(offset=0, size=0, path='')})
+    if 'm_IsPreProcessed' in t:  # set on every swizzled original (blob present), clear on crunched/linear ones
+        t['m_IsPreProcessed'] = bool(blob)
+    o.save_typetree(t)
+    return (f'{tid}\tconverted\t{src}->{fmt.name}\tlog2_gobs={lg}\tbytes={len(raw)}\tpremul_mae={err:.2f}'
+            f'\traw_sha_old={sha(old_raw)[:16]}\traw_sha_new={sha(raw)[:16]}')
+
+
 def splice(lin, orig_img, new_img, info, enc=encode_crop):
     """returns (new linear bytes, changed block list). Images are top-down RGBA of the visible size;
     storage is bottom-up, padded to W x H (padding never counts as an edit)."""
@@ -1015,7 +1116,7 @@ def targets():
     return {t: os.path.join(od, safe(t) + '.png') for t in sorted({r['tex'] for r in lg['rows']})}
 
 
-def build(base=None, out=None):
+def build(base=None, out=None, crunched_to=None):
     out = out or C['OUT']
     tg = targets()
     rep = []
@@ -1026,6 +1127,10 @@ def build(base=None, out=None):
             if tid.split('|')[0] != fk:
                 continue
             o, d = tx[tid]
+            if is_crunched(d):  # variable-size crunch payload: re-encoded to a plain format, never spliced
+                rep.append(convert_crunched(env, o, d, tid, png, crunched_to))
+                print(rep[-1], flush=True)
+                continue
             info = fmt_info(d)
             raw, where = get_raw(env, o, d)
             new = np.asarray(Image.open(png).convert('RGBA'))
@@ -1061,6 +1166,37 @@ def build(base=None, out=None):
         h.write('\n'.join(rep) + '\n')
 
 
+def verify_converted(tid, png, o0, d0, o1, d1, stats):
+    """a crunched target rebuilt by --crunched-to: plain format, inline payload, Switch blob rule, decode within
+    CRUNCH_MAE of the edited PNG (inside and outside the edit: the whole texture is re-encoded)"""
+    from UnityPy.helpers import TextureSwizzler as TS
+    from UnityPy.enums import TextureFormat as TF, BuildTarget
+    bad = []
+    fmt = TF(d1.m_TextureFormat)
+    if fmt.name not in CRUNCH_TO.values():
+        return [f'{tid}: still {fmt.name} (build without --crunched-to?)']
+    raw = bytes(d1.image_data or b'')
+    blob = bytes(d1.m_PlatformBlob or b'')
+    if (d1.m_StreamData and d1.m_StreamData.path) or len(raw) != d1.m_CompleteImageSize or \
+            (d0.m_Width, d0.m_Height) != (d1.m_Width, d1.m_Height):
+        bad.append(f'{tid}: converted header/payload inconsistent')
+    if o1.platform == BuildTarget.Switch:
+        w = [int.from_bytes(blob[i:i + 4], 'little') for i in range(0, len(blob), 4)]
+        lg = switch_log2_gobs(d1.m_Height, TS.TEXTURE_FORMAT_BLOCK_SIZE_MAP[fmt][1])
+        if len(blob) != 92 or w[2] != lg or w[-2:] != [len(raw)] * 2:
+            bad.append(f'{tid}: Switch blob not recomputed (log2 gobs {w[2:3]} expected {lg})')
+    a0, a1 = decode(d0), decode(d1)
+    new = np.asarray(Image.open(png).convert('RGBA'))
+    keep = (a0 == new).all(axis=2)
+    err, out_err = premul_mae(a1, new), premul_mae(a1[keep][None], a0[keep][None]) if keep.any() else 0.0
+    if err > CRUNCH_MAE or out_err > CRUNCH_MAE:
+        bad.append(f'{tid}: converted decode error premul_mae={err:.2f} outside={out_err:.2f} > {CRUNCH_MAE}')
+    stats.append(f'{tid}\tconverted={TF(d0.m_TextureFormat).name}->{fmt.name}\tpremul_mae={err:.2f}'
+                 f'\toutside_premul_mae={out_err:.2f}')
+    Image.fromarray(a1).save(os.path.join(C['TS'], C['TID'], safe(tid) + '.reloaded.png'))
+    return bad
+
+
 def raw_objs(env):
     return {(o.assets_file.name, o.path_id): o.get_raw_data() for o in env.objects}
 
@@ -1083,7 +1219,7 @@ def verify(base=None, out=None):
             bad.append(f'{fk}: object set differs')
         t0, t1 = textures(e0, fk), textures(e1, fk)
         inline = {(t0[t][0].assets_file.name, t0[t][0].path_id) for t in tg if t.split('|')[0] == fk
-                  and get_raw(e0, *t0[t])[1][0] == 'inline'}
+                  and (get_raw(e0, *t0[t])[1][0] == 'inline' or is_crunched(t0[t][1]))}
         nd = sum(1 for k in r0 if r0[k] != r1.get(k) and k not in inline)
         if nd:
             bad.append(f'{fk}: {nd} non-target objects raw-changed')
@@ -1129,6 +1265,9 @@ def verify(base=None, out=None):
             if tid.split('|')[0] != fk:
                 continue
             (o0, d0), (o1, d1) = t0[tid], t1[tid]
+            if is_crunched(d0):
+                bad += verify_converted(tid, png, o0, d0, o1, d1, stats)
+                continue
             info = fmt_info(d0)
             fmt, s_fmt, bw, bh, sw, gobs, W, H = info
             nb = block_bytes(bw, bh, s_fmt)
@@ -1177,6 +1316,9 @@ def noop():
         for tid in tg:
             if tid.split('|')[0] == fk:
                 o, d = tx[tid]
+                if is_crunched(d):  # re-encoded by build --crunched-to, no in-place codec to gate
+                    print(f'noop {tid}: crunched, converted by build --crunched-to (codec gate n/a)', flush=True)
+                    continue
                 info = fmt_info(d)
                 raw, where = get_raw(env, o, d)
                 orig = decode(d)
@@ -1386,6 +1528,32 @@ def selftest():
     blk[3, 10:20] = (128, 128, 128, 255)
     mk, inkc = ink_mask(blk, 48, 1)
     assert list(inkc) == [0, 0, 0] and mk[4:8, 10:20].all() and mk[3, 10:20].all() and not mk[0].any() and mk.sum() == 84
+    # crunched texture without --crunched-to: refused with the option named
+    try:
+        convert_crunched(None, None, argparse.Namespace(m_TextureFormat=29), 't', None, None)
+        refused = False
+    except AssertionError as e:
+        refused = '--crunched-to' in str(e)
+    assert refused
+    if UnityPy is not None:  # --crunched-to: re-encode, Switch blob rule, decode back through UnityPy
+        from UnityPy.enums import BuildTarget
+        gy, gx = np.mgrid[0:56, 0:100]
+        im = np.dstack([gx * 2, gy * 4, 255 - gx * 2, np.clip(gx * 5, 0, 255)]).astype(np.uint8)
+        for tgt, lg_exp, tol in (('dxt5', 1, CRUNCH_MAE), ('rgba32', 3, 0), ('dxt1', 1, CRUNCH_MAE)):
+            src = im.copy()
+            if tgt == 'dxt1':
+                src[..., 3] = 255
+            fmt, raw, blob, lg = plain_texture(src, tgt, True)
+            assert lg == lg_exp and blob[8:12] == lg.to_bytes(4, 'little') and len(blob) == 92, (tgt, lg)
+            back = decode_raw(raw, 100, 56, fmt, BuildTarget.Switch, blob)
+            assert premul_mae(back, src) <= tol, (tgt, premul_mae(back, src))
+            fmt, raw, blob, lg = plain_texture(src, tgt, False)
+            back = decode_raw(raw, 100, 56, fmt, BuildTarget.StandaloneWindows64, blob)
+            assert blob == b'' and premul_mae(back, src) <= tol, (tgt, 'linear')
+        # the recomputed blob reproduces an original Switch RGBA32 367x123 header (log2 gobs 4, size 188416)
+        blob = plain_texture(np.zeros((123, 367, 4), np.uint8), 'rgba32', True)[2]
+        assert blob.hex() == '00000000200000000400000007000100' + '00' * 68 + '00e0020000e00200', blob.hex()
+        assert switch_log2_gobs(1152, 4) == 4 and switch_log2_gobs(40, 4) == 0
     fonts = [p for p in (os.environ.get('GT_TEST_FONT'), 'E:/NSW/_tools/_fonts/NotoSansKR-Bold.ttf',
                          'C:/Windows/Fonts/malgunbd.ttf') if p and os.path.exists(p)]
     if not fonts:
@@ -1444,6 +1612,9 @@ def main(argv=None):
     ap.add_argument('--spec', help='spec TSV(s) relative to image_translation, comma-separated (overrides the config)')
     ap.add_argument('--skip-missing', action='store_true',
                     help='render: leave rows whose ko/ref PNG does not exist yet pending (listed in render_log.json)')
+    ap.add_argument('--crunched-to', choices=sorted(CRUNCH_TO),
+                    help='build: re-encode DXT1Crunched/DXT5Crunched targets to this plain format (inline payload, '
+                         'Switch swizzle + recomputed m_PlatformBlob); without it such targets are refused')
     a = ap.parse_args(argv)
     if a.cmd == 'selftest':
         return selftest()
@@ -1471,7 +1642,7 @@ def main(argv=None):
     elif a.cmd == 'render':
         render(a.skip_missing)
     elif a.cmd == 'build':
-        build(a.base, a.out)
+        build(a.base, a.out, a.crunched_to)
     elif a.cmd == 'verify':
         return 0 if verify(a.base, a.out) else 1
     elif a.cmd == 'noop':

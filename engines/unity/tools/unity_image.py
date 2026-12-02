@@ -66,8 +66,11 @@ LOC_GATE = 0.90
 BLOCK_BYTES = 16  # UnityPy TEXTURE_FORMAT_BLOCK_SIZE_MAP blocks are 16 bytes (ASTC/BC7 4x4.., RGBA32 4x1)
 
 
-def block_bytes(bw, bh):
-    """bytes per storage block: 16 for the UnityPy map entries, 4 for an unswizzled RGBA32 pixel (fmt_info 1x1)"""
+def block_bytes(bw, bh, s_fmt=None):
+    """bytes per storage block: 16 for the UnityPy map entries, 4 for an unswizzled RGBA32 pixel (fmt_info 1x1),
+    3 for an unswizzled RGB24 pixel"""
+    if getattr(s_fmt, 'name', s_fmt) == 'RGB24':
+        return 3
     return 4 if (bw, bh) == (1, 1) else BLOCK_BYTES
 C = {}  # run context: P TID IT WORK OUT TS ART SRC SPEC FILES FONTS primary prim_root round
 
@@ -712,8 +715,9 @@ def fmt_info(d):
     if sw:
         W, H = TS.get_padded_texture_size(d.m_Width, d.m_Height, bw, bh, gobs)
     else:
-        if fmt == TF.RGBA32:  # unswizzled RGBA32 is stored unpadded (w*h*4): use 1x1 "blocks" of 4 bytes
+        if fmt in (TF.RGBA32, TF.RGB24):  # unswizzled RGBA32/RGB24: unpadded w*h*4 / w*h*3 -> 1x1 "blocks"
             bw = bh = 1
+            s_fmt = fmt  # Switch-swizzled RGB24 is stored as RGBA32; unswizzled RGB24 keeps 3 bytes per pixel
         W, H = -(-d.m_Width // bw) * bw, -(-d.m_Height // bh) * bh
     return fmt, s_fmt, bw, bh, sw, gobs, W, H
 
@@ -757,7 +761,7 @@ def mip_levels(d, info, n):
     mips = int(getattr(d, 'm_MipCount', 1) or 1)
     if mips <= 1:
         return [(0, n, d.m_Width, d.m_Height, W, H, gobs)]
-    nb, out, off = block_bytes(bw, bh), [], 0
+    nb, out, off = block_bytes(bw, bh, s_fmt), [], 0
     for k in range(mips):
         lw, lh = max(1, d.m_Width >> k), max(1, d.m_Height >> k)
         by = -(-lh // bh)
@@ -797,6 +801,8 @@ def encode_crop(rgba, s_fmt):
     from UnityPy.export import Texture2DConverter as TC
     from UnityPy.enums import TextureFormat as TF
     h, w = rgba.shape[:2]
+    if getattr(s_fmt, 'name', s_fmt) == 'RGB24':  # alpha is not stored
+        return np.ascontiguousarray(rgba[..., :3]).tobytes()
     data = np.ascontiguousarray(rgba).tobytes()
     if s_fmt.name.startswith('ASTC'):
         return TC.compress_astc(data, w, h, s_fmt)
@@ -812,7 +818,7 @@ def splice(lin, orig_img, new_img, info, enc=encode_crop):
     storage is bottom-up, padded to W x H (padding never counts as an edit)."""
     fmt, s_fmt, bw, bh, sw, gobs, W, H = info
     h, w = orig_img.shape[:2]
-    nb = block_bytes(bw, bh)
+    nb = block_bytes(bw, bh, s_fmt)
 
     def prep(im):
         return np.pad(im[::-1], ((0, H - h), (0, W - w), (0, 0)), mode='constant')
@@ -983,7 +989,7 @@ def verify(base=None, out=None):
             (o0, d0), (o1, d1) = t0[tid], t1[tid]
             info = fmt_info(d0)
             fmt, s_fmt, bw, bh, sw, gobs, W, H = info
-            nb = block_bytes(bw, bh)
+            nb = block_bytes(bw, bh, s_fmt)
             l0 = np.frombuffer(bytes(to_linear(get_raw(e0, o0, d0)[0], info)), np.uint8).reshape(-1, nb)
             l1 = np.frombuffer(bytes(to_linear(get_raw(e1, o1, d1)[0], info)), np.uint8).reshape(-1, nb)
             chb = (l0 != l1).any(axis=1)
@@ -1148,6 +1154,13 @@ def selftest():
     out5, ch5 = splice(bytearray(o5[::-1].tobytes()), o5, n5, (None, 'RGBA32', 1, 1, False, 0, 5, 3),
                        enc=lambda im, f: np.ascontiguousarray(im).tobytes())
     assert ch5 == [(2, 4)] and bytes(out5) == n5[::-1].tobytes() and len(out5) == 5 * 3 * 4
+    # unswizzled RGB24: 1x1 blocks of 3 bytes, alpha dropped by the encoder
+    o3 = o5.copy()
+    o3[..., 3] = 255
+    n3 = o3.copy()
+    n3[1, 2] = (7, 8, 9, 255)
+    out3, ch3 = splice(bytearray(o3[::-1, :, :3].tobytes()), o3, n3, (None, 'RGB24', 1, 1, False, 0, 5, 3))
+    assert ch3 == [(1, 2)] and bytes(out3) == n3[::-1, :, :3].tobytes() and block_bytes(1, 1, 'RGB24') == 3
     # 4x4 block layout with a fake 16-byte "codec" (block = its 16 alpha bytes): one block changed
     info4 = (None, 'ASTC_4x4', 4, 4, False, 0, w, h)
 

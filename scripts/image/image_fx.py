@@ -10,11 +10,21 @@ operations (shared tool; replaces per-title glow-label / twin-clean / logo-mask 
   python -I image_fx.py logomask <logo_on_white.png> <out.png> [--gain 3]
         opaque logo on white (no alpha) -> white lettering whose alpha = ink coverage (255 - min RGB) * gain; then
         `unity_image.py halo <out.png> <alpha source> <final.png>` rebuilds the source's soft glow around it.
+  python -I image_fx.py segments <png> [x0,y0,x1,y1] [--det 60] [--gap 10] [--plate #rgb|local]
+        horizontal ink runs inside a box on an opaque plate (ink = max |RGBA - plate| > det; plate = border median) or a
+        transparent sprite (alpha > 20): x y w h fill-ratio and the ink-core colour per run (`comps` covers alpha only)
+  python -I image_fx.py snapspec <items.tsv> <out_spec.tsv>
+        batch unity_image spec rows for many small labels. items columns: key png tex_id search(x0,y0,x1,y1) ja ko
+        [mode det pad ext(L,R) gap minw] + any spec column (font, thr, dilate, erase, plate, align, rot, notes...) passed
+        through; png relative to the items file. Box = ink bbox + pad, mode sticker/badge from the border, size from the
+        ink height, fill = ink-core colour (ink_fill) unless given. `ja`/`ko` with `|` = labels of one strip paired in
+        order with its ink runs (count mismatch fails); keys get _00, _01...
   python -I image_fx.py selftest
 Library: fit_glow(rgba, ink, region, plate) measures a soft halo (colour, gaussian sigma, gain) around hard lettering;
 glow_layer(alpha01, glow) renders one; parse_glow / fmt_glow read and write the spec form '#rrggbb[aa]:sigma[:gain]'.
 """
 import argparse
+import os
 import sys
 
 import cv2
@@ -139,7 +149,135 @@ def logomask(rgb, gain=3.0):
     return out
 
 
+def box_ref(s, plate=None):
+    """reference colour of a crop: None for a transparent sprite (border alpha median < 10), else `plate`
+    (#rrggbb[aa] | local = most common colour) or the border median"""
+    border = np.concatenate([s[0], s[-1], s[:, 0], s[:, -1]]).astype(int)
+    if plate and plate.startswith('#'):
+        c = plate.lstrip('#')
+        return np.array([int(c[i:i + 2], 16) for i in range(0, len(c), 2)] + [255] * (4 - len(c) // 2))
+    if plate == 'local':
+        u, n = np.unique(s.reshape(-1, 4).astype(int), axis=0, return_counts=True)
+        return u[n.argmax()]
+    return None if np.median(border[:, 3]) < 10 else np.median(border, axis=0)
+
+
+def ink_of(s, ref, det):
+    """ink mask of a crop: alpha > 20 on a transparent sprite (ref None), else max |RGBA - ref| > det"""
+    return s[:, :, 3] > 20 if ref is None else np.abs(s.astype(int) - ref).max(axis=2) > det
+
+
+def ink_runs(ink, gap=6, minw=1):
+    """horizontal ink runs of a mask: columns with ink, split where the empty gap exceeds `gap` px ->
+    [(x, y, w, h, fill ratio)] in mask coordinates, runs narrower than minw dropped"""
+    cols = np.flatnonzero(ink.any(axis=0))
+    out = []
+    if not len(cols):
+        return out
+    cuts = np.flatnonzero(np.diff(cols) > gap + 1)
+    for s0, s1 in zip(np.r_[0, cuts + 1], np.r_[cuts, len(cols) - 1]):
+        x0, x1 = cols[s0], cols[s1]
+        ys = np.flatnonzero(ink[:, x0:x1 + 1].any(axis=1))
+        if x1 - x0 + 1 >= minw:
+            out.append((int(x0), int(ys[0]), int(x1 - x0 + 1), int(ys[-1] - ys[0] + 1),
+                        float(ink[ys[0]:ys[-1] + 1, x0:x1 + 1].mean())))
+    return out
+
+
+def ink_fill(s, ink, ref):
+    """text colour sampled from the source ink core (small or glowing lettering where ring fitting misreads the halo):
+    transparent sprite -> median RGB of ink pixels with alpha in the top 20 %; plate -> of the 25 % farthest from it"""
+    px = s[ink].astype(int)
+    assert len(px), 'ink_fill: no ink'
+    if ref is None:
+        core = px[px[:, 3] >= np.percentile(px[:, 3], 80)]
+    else:
+        d = np.abs(px - ref).max(axis=1)
+        core = px[d >= np.percentile(d, 75)]
+    return '#%02x%02x%02x' % tuple(int(v) for v in np.median(core[:, :3], axis=0))
+
+
+SPEC_COLS = ('key status mode tex_id box also tex_id_p2 ja ko font fill bands tbox size sx thr align notes ref scale dilate '
+             'erase plate clip glow rot').split()
+SNAP_KEYS = ('png', 'search', 'det', 'pad', 'ext', 'gap', 'minw')
+
+
+def snap_rows(a, it):
+    """one snapspec item -> unity_image spec rows. Search box x0,y0,x1,y1 is snapped to the ink bbox + pad; mode
+    sticker (transparent border) or badge; size from the ink height; fill sampled from the ink core unless given.
+    ja/ko with `|` = several labels in one strip: the ink runs (split at > gap px, >= minw px wide) are paired in order."""
+    x0, y0, x1, y1 = (int(v) for v in it['search'].split(','))
+    s = a[y0:y1, x0:x1]
+    ref = box_ref(s, it.get('plate'))
+    ink = ink_of(s, ref, int(it.get('det') or 45))
+    ja, ko = it.get('ja', '').split('|'), it['ko'].split('|')
+    if len(ko) > 1:
+        runs = ink_runs(ink, int(it.get('gap') or 6), int(it.get('minw') or 1))
+        assert len(runs) == len(ko) == len(ja), (it['key'], 'runs', [r[:4] for r in runs], 'labels', len(ko))
+        parts = [(f"{it['key']}_{i:02d}", (rx, 0, rx + rw, ink.shape[0]), j, k)
+                 for i, ((rx, _, rw, _, _), j, k) in enumerate(zip(runs, ja, ko))]
+    else:
+        parts = [(it['key'], (0, 0, ink.shape[1], ink.shape[0]), ja[0], ko[0])]
+    pad = int(it.get('pad') or 4)
+    L, R = (int(v) for v in (it.get('ext') or '0,0').split(','))
+    rows = []
+    for key, (px0, py0, px1, py1), j, k in parts:
+        sub_ink = np.zeros_like(ink)
+        sub_ink[py0:py1, px0:px1] = ink[py0:py1, px0:px1]
+        ys, xs = np.nonzero(sub_ink)
+        assert len(xs), (key, 'no ink in the search box')
+        bx0, by0 = max(x0 + xs.min() - pad, 0), max(y0 + ys.min() - pad, 0)
+        bx1, by1 = min(x0 + xs.max() + 1 + pad, a.shape[1]), min(y0 + ys.max() + 1 + pad, a.shape[0])
+        w, h = bx1 - bx0, by1 - by0
+        r = {c: '' for c in SPEC_COLS}
+        r.update(key=key, status='typeset', mode=it.get('mode') or ('sticker' if ref is None else 'badge'),
+                 box=f'{bx0},{by0},{w},{h}', ja=j, ko=k, tbox=f'{-L},0,{w + L + R},{h}',
+                 size=str(max(int((h - 2 * pad) / 0.9), 12)), fill=ink_fill(s, sub_ink, ref), bands='none',
+                 align='center')
+        r.update({c: v for c, v in it.items() if c in SPEC_COLS and v and c not in ('key', 'ja', 'ko')})
+        rows.append(r)
+    return rows
+
+
+def snapspec(items_path, out_path):
+    """items TSV (key png tex_id search ja ko [mode det pad ext gap minw] [any spec column]) -> spec TSV"""
+    from PIL import Image
+    imgs, rows = {}, []
+    with open(items_path, encoding='utf-8') as h:
+        hdr = h.readline().rstrip('\n').split('\t')
+        items = [dict(zip(hdr, ln.rstrip('\n').split('\t'))) for ln in h if ln.strip() and not ln.startswith('#')]
+    base = os.path.dirname(os.path.abspath(items_path))
+    for it in items:
+        p = os.path.join(base, it['png'])
+        if p not in imgs:
+            imgs[p] = np.asarray(Image.open(p).convert('RGBA'))
+        rows += snap_rows(imgs[p], it)
+    with open(out_path, 'w', encoding='utf-8', newline='\n') as h:
+        h.write('\t'.join(SPEC_COLS) + '\n' + ''.join('\t'.join(r[c] for c in SPEC_COLS) + '\n' for r in rows))
+    return rows
+
+
 def selftest():
+    # segments / snapspec / ink colour on synthetic plates
+    pl = np.zeros((30, 200, 4), np.uint8)
+    pl[:] = (30, 40, 90, 255)
+    pl[8:22, 20:50] = pl[8:22, 56:70] = (250, 240, 200, 255)  # label 1 = two glyph blocks 6 px apart
+    pl[10:20, 120:160] = (250, 240, 200, 255)  # label 2
+    pl[7, 20:50] = (140, 140, 140, 255)  # AA rim: not the core colour
+    ref = box_ref(pl)
+    assert list(ref) == [30, 40, 90, 255]
+    rr = ink_runs(ink_of(pl, ref, 45), gap=6)
+    assert [r[:4] for r in rr] == [(20, 7, 50, 15), (120, 10, 40, 10)], rr
+    assert ink_fill(pl, ink_of(pl, ref, 45), ref) == '#faf0c8'
+    rows = snap_rows(pl, dict(key='k', search='0,0,200,30', ja='a|b', ko='가|나', font='F', align='right', ext='0,10'))
+    assert [r['box'] for r in rows] == ['16,3,58,23', '116,6,48,18'] and rows[0]['key'] == 'k_00' and rows[1]['ko'] == '나'
+    assert rows[0]['mode'] == 'badge' and rows[0]['font'] == 'F' and rows[0]['align'] == 'right'
+    assert rows[0]['tbox'] == '0,0,68,23' and rows[0]['fill'] == '#faf0c8'
+    sp = np.zeros((20, 40, 4), np.uint8)  # transparent sprite: glowing text, core alpha 255, halo 60
+    sp[4:16, 8:32] = (255, 200, 0, 60)
+    sp[8:12, 12:28] = (255, 255, 255, 255)
+    r1 = snap_rows(sp, dict(key='s', search='0,0,40,20', ko='가'))[0]
+    assert r1['mode'] == 'sticker' and r1['fill'] == '#ffffff' and r1['box'] == '4,0,32,20', r1
     g = parse_glow('#ffeecc:4')
     assert g == ((255, 238, 204, 255), 4.0, 2.0) and parse_glow(fmt_glow(g)) == g
     assert parse_glow('#10203080:2.5:1.5') == ((16, 32, 48, 128), 2.5, 1.5) and fmt_glow(parse_glow('#10203080:2.5:1.5')) == '#10203080:2.5:1.5'
@@ -192,15 +330,34 @@ def selftest():
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('cmd', choices=['twinclean', 'logomask', 'selftest'])
+    ap.add_argument('cmd', choices=['twinclean', 'logomask', 'segments', 'snapspec', 'selftest'])
     ap.add_argument('args', nargs='*')
     ap.add_argument('--grow', type=int, default=1)
     ap.add_argument('--diff', type=int, default=24)
     ap.add_argument('--gain', type=float, default=3.0)
+    ap.add_argument('--det', type=int, default=60)
+    ap.add_argument('--gap', type=int, default=10)
+    ap.add_argument('--plate', help='segments: #rrggbb[aa] | local (default: border median)')
     a = ap.parse_args(argv)
     if a.cmd == 'selftest':
         return selftest()
     from PIL import Image
+    if a.cmd == 'segments':
+        im = np.asarray(Image.open(a.args[0]).convert('RGBA'))
+        x0, y0, x1, y1 = (int(v) for v in a.args[1].split(',')) if len(a.args) > 1 else (0, 0, im.shape[1], im.shape[0])
+        s = im[y0:y1, x0:x1]
+        ref = box_ref(s, a.plate)
+        ink = ink_of(s, ref, a.det)
+        print('plate', 'transparent' if ref is None else [int(v) for v in ref])
+        print('x\ty\tw\th\tfill_ratio\tink')
+        for rx, ry, rw, rh, fr in ink_runs(ink, a.gap):
+            sub = np.zeros_like(ink)
+            sub[ry:ry + rh, rx:rx + rw] = ink[ry:ry + rh, rx:rx + rw]
+            print(f'{x0 + rx}\t{y0 + ry}\t{rw}\t{rh}\t{fr:.2f}\t{ink_fill(s, sub, ref)}')
+        return 0
+    if a.cmd == 'snapspec':
+        print('snapspec ->', a.args[1], 'rows', len(snapspec(a.args[0], a.args[1])))
+        return 0
     if a.cmd == 'twinclean':
         if len(a.args) != 4:
             sys.exit(__doc__)

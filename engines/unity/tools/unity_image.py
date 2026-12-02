@@ -34,7 +34,14 @@ Spec columns: key status mode tex_id box also tex_id_p2 ja ko font fill bands tb
   [erase] (badge: `inpaint` always inpaints the mask; default flat plate fill when the plate is uniform. Use it on
   gradient/textured plates such as parchment, where one flat colour leaves glyph-shaped patches; `row` fills each masked
   pixel with the median of its row's plate pixels, for horizontally striped/scanline plates where inpaint leaves blotches;
-  `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip))
+  `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip);
+  `alpha` = plate shape over transparency (hex cell, skewed tag): plate = convex hull of the box's unmasked opaque
+  pixels, masked pixels inside it get RGB inpainted from it (alpha kept), masked pixels outside it become transparent,
+  transparent pixels are never filled opaque)
+  [fill=ink] (text modes: fill colour sampled from the source ink core (image_fx.ink_fill) instead of the ring fit,
+  for small or glowing lettering) [align] center (default) | left | right
+  Batch rows for many small labels: `image_fx.py snapspec` (search box -> ink bbox, size, fill; strips of several
+  labels split by ink runs); `image_fx.py segments` lists ink runs on opaque plates (`comps` = alpha only)
   [plate] (badge/page: plate colour for the erase mask/fill instead of the box-border median, which is wrong when the
   text fills the box height or the border is transparent: `#rrggbb[aa]` explicit, `local` = most common opaque colour
   inside the box; empty/`-` = border median as before)
@@ -397,6 +404,8 @@ def draw_text(canvas, box, text, font_path, fill, bands, size0=None, align='cent
         bb = f.getbbox(t, stroke_width=sw * SS)
         tw = bb[2] - bb[0]
         cx = (L.width - tw) // 2 - bb[0] if align == 'center' else pad * SS + sw * SS - bb[0]
+        if align == 'right':
+            cx = L.width - pad * SS - sw * SS - bb[2]
         rem = sw
         for col, bw_ in bands:
             dr.text((cx, cy), t, font=f, fill=col + (255,), stroke_width=rem * SS, stroke_fill=col + (255,))
@@ -667,6 +676,22 @@ def row_fill(sub, mask, bgc):
         sub[yy][m] = np.asarray(v).astype(np.uint8)  # truncation, as before
 
 
+def alpha_erase(sub, mask):
+    """erase=alpha: the plate is the convex hull of the box's unmasked opaque pixels (hex cell, tilted tag). Masked
+    pixels inside it get RGB inpainted from the plate (alpha kept); masked pixels outside it (lettering overhanging onto
+    transparency) become transparent; transparent pixels are never filled."""
+    op = (sub[:, :, 3] > 200) & ~mask
+    hull = np.zeros(mask.shape, np.uint8)
+    if op.sum() >= 3:
+        cv2.fillConvexPoly(hull, cv2.convexHull(np.argwhere(op)[:, ::-1].astype(np.int32)), 1)
+    hull = hull.astype(bool)
+    fillm = mask & hull & (sub[:, :, 3] > 0)
+    m8 = (mask | ~hull).astype(np.uint8)  # sources = unmasked plate pixels inside the hull only
+    rgb = cv2.inpaint(np.ascontiguousarray(sub[:, :, :3]), m8, 3, cv2.INPAINT_TELEA)
+    sub[:, :, :3] = np.where(fillm[:, :, None], rgb, sub[:, :, :3])  # alpha kept: the plate under the text
+    sub[mask & ~hull] = 0
+
+
 def apply_row(a, r, box, it, fonts):
     x, y, w, h = box
     mode = r['mode']
@@ -732,6 +757,8 @@ def apply_row(a, r, box, it, fonts):
             row_fill(sub, mask, bgc)
         elif r.get('erase') == 'col':  # horizontal gradient plate: median of the column's plate pixels (incl. alpha)
             row_fill(sub.transpose(1, 0, 2), mask.T, bgc)
+        elif er == 'alpha':  # plate shape over transparency (hex/skewed tag): never paint transparent pixels opaque
+            alpha_erase(sub, mask)
         elif mode == 'page' or (r.get('erase') != 'inpaint' and not mask.all()
                               and (np.abs(sub.astype(int) - bgc).max(axis=2) < 24)[inside & ~mask].mean() > 0.97):
             sub[mask] = bgc.astype(np.uint8)
@@ -767,7 +794,9 @@ def apply_row(a, r, box, it, fonts):
             info['glow'] = 'none (no soft halo)'
     if glow:
         info['glow'] = image_fx.fmt_glow(glow)
-    if r.get('fill'):
+    if r.get('fill') == 'ink':  # small/glowing lettering: colour of the source ink core, not the ring fit
+        fill = hexc(image_fx.ink_fill(src, mask, bgc if mode in ('badge', 'page') else None))
+    elif r.get('fill'):
         fill = hexc(r['fill'])
     if r.get('bands'):
         bands = parse_bands(r['bands'])
@@ -1528,6 +1557,19 @@ def selftest():
     blk[3, 10:20] = (128, 128, 128, 255)
     mk, inkc = ink_mask(blk, 48, 1)
     assert list(inkc) == [0, 0, 0] and mk[4:8, 10:20].all() and mk[3, 10:20].all() and not mk[0].any() and mk.sum() == 84
+    # erase=alpha: white lettering on a blue diamond overhangs onto transparency -> inside inpainted, overhang cleared
+    yy, xx = np.mgrid[0:40, 0:60]
+    dia = np.abs(xx - 30) / 22 + np.abs(yy - 20) / 16 <= 1
+    hx = np.zeros((40, 60, 4), np.uint8)
+    hx[dia] = (30, 60, 200, 255)
+    txt = np.zeros((40, 60), bool)
+    txt[17:23, 2:58] = True  # wider than the diamond at that height
+    hx[txt] = (255, 255, 255, 255)
+    hm = cv2.dilate(txt.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    h0 = hx.copy()
+    alpha_erase(hx, hm)
+    assert (hx[~dia & ~hm, 3] == 0).all() and (hx[hm & ~dia, 3] == 0).all(), 'transparent area painted'
+    assert (hx[20, 20:40, 2] > 150).all() and (hx[20, 20:40, 3] == 255).all() and (hx[~hm] == h0[~hm]).all()
     # crunched texture without --crunched-to: refused with the option named
     try:
         convert_crunched(None, None, argparse.Namespace(m_TextureFormat=29), 't', None, None)
@@ -1596,6 +1638,20 @@ def selftest():
         i5 = apply_row(b2, dict(key='i', mode='badge', ko='가', font='K', erase='ink', fill='#ffffff', bands='none'),
                        (0, 0, 30, 12), '.', F)
         assert i5["cleared"] == 84 and (b2[5, 3] == (0, 0, 0, 255)).all() and (b2[4:8, 10:20, :3] < 250).any(), i5
+        # align=right puts the ink against the box's right edge (left/center unchanged)
+        xs_ = {}
+        for al_ in ('left', 'center', 'right'):
+            c_ = np.zeros((30, 200, 4), np.uint8)
+            draw_text(c_, (0, 0, 200, 30), '가나', fonts[0], (255, 255, 255), [], 20, al_)
+            xs_[al_] = np.nonzero(c_[..., 3].any(0))[0]
+        assert xs_['left'][0] < 5 and xs_['right'][-1] > 194 and xs_['left'][0] < xs_['center'][0] < xs_['right'][0], xs_
+        # fill=ink: glowing white text (yellow halo) on transparency -> white, not the ring-fit halo colour
+        gl_ = np.zeros((20, 40, 4), np.uint8)
+        gl_[4:16, 8:32] = (255, 200, 0, 60)
+        gl_[8:12, 12:28] = (255, 255, 255, 255)
+        i6 = apply_row(gl_, dict(key='f', mode='sticker', ko='가', font='K', fill='ink', bands='none'), (0, 0, 40, 20),
+                       '.', F)
+        assert i6['fill'] == '#ffffff', i6
     print('unity_image selftest OK')
     return 0
 

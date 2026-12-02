@@ -8,7 +8,8 @@ Read and follow <GT_HOME>/briefs/<template>.md. Vars: P=<project root>; TID=<bas
 
 | 템플릿 | 용도 | 필수 변수 |
 |---|---|---|
-| `translate-continue.md` | 일괄 번역 이어하기 | P |
+| `translate-continue.md` | 일괄 번역 이어하기 (작업자 1명) | P |
+| `translate-parallel.md` | 한 타이틀 병렬 작업자 (범위·상태 파일·접두어 분리) | P, W, RANGE(단위 포함), PREFIX |
 | `stage-font.md` | 텍스트 QA·폰트 (gt-text-qa) | P |
 | `stage-review.md` | 텍스트 리뷰·im-not-ai (gt-text-review) | P |
 | `stage-image.md` | 이미지 분석·조판·imagegen·QA | P |

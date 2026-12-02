@@ -10,6 +10,19 @@ description: "Orchestrate a fail-closed Korean game-localization workflow across
 전체 컨테이너 LayeredFS 교체는 원본과 동일한 내부 멤버를 허용한다. 단계·상태·정리 규칙은
 `$GT_HOME/common/pipeline-contract.json`과 `pipeline-contract.md`를 기준으로 한다.
 
+## 토큰 낭비 방지 (최상위, 반복 관측된 낭비)
+
+아래 낭비는 여러 배치에서 반복됐다. 코디네이터·모든 서브에이전트에 적용한다(자세히: `common/harness-performance.md`).
+
+| 낭비 | 대신 할 것 |
+|---|---|
+| 타이틀마다 스크립트를 다시 씀: 미번역 slice 스크립트 사본, 타이틀별 사용자 빌드 스크립트, 스크래치패드의 즉석 커버리지·괄호 수정·리플로 스크립트 | 공용 도구만: `bulk_tool.py slice`/`gaps`/`check [--ko-punct]`/`review-apply`, 빌드는 `bulk_tool.py inject --rows <manifest>` + `gt-nsw-build`. 모자라면 공용 도구를 고치고 테스트를 붙인다 |
+| 배치 중간에 전체 `check --all`·`check-all`을 반복 | 이어하기 중에는 검사하지 않는다. 타이틀 끝에 1회(병렬이면 마지막에 끝난 작업자가 1회) |
+| 이어하기 실행에서 스킬·긴 문서를 다시 읽음 | `RESUME.md`와 원문 slice만 읽는다 |
+| 작업자가 구간 단위(export 줄 vs n)를 잘못 읽음 | 구간은 항상 `export 줄 a-b` 또는 `n a-b`로 쓴다. 모르면 `bulk_tool.py gaps`로 확인 |
+| 작업자가 다른 작업자의 파트를 고침 | 자기 범위·자기 접두어 파트만 쓴다. 남의 범위 문제는 자기 State 줄에 적고 넘긴다 |
+| 병렬 모드에서 `next` 실행(남의 범위 빈칸을 가리킴) | `gaps --from <a> --to <b>`로 자기 범위만 본다 |
+
 ## 최상위 규칙: 공용 도구만 쓴다
 
 이 규칙은 아래 모든 절과 단계 스킬보다 우선한다.
@@ -26,6 +39,8 @@ description: "Orchestrate a fail-closed Korean game-localization workflow across
   | 서브에이전트 브리프 | `briefs/<template>.md` + 변수만 전달 (긴 브리프 새로 작성 금지) |
   | 폰트 아틀라스·이미지·레지스트리 검증 | `npm run font:validate` / `image:validate` / `registry:check` |
   | 일괄 번역 export·재개·dupfill(화자·TM)·검사·세그먼트 TM·병합·HELD 반영·RESUME.md | `python -I scripts/bulk/bulk_tool.py <cmd> -p <_work/TID>` (엔진은 `--adapter engines/<engine>/tools/*_adapter.py`) |
+  | 미번역 구간·원문 slice (타이틀별 slice 스크립트 사본은 폐기) | `bulk_tool.py gaps [--from --to]` / `slice --from <export 줄\|n:N> --count 400` + 미번역만 옵션 (`briefs/translate-continue.md`) |
+  | `_titles/_manage` TSV 로그 덧붙이기 (UTF-8 BOM·CRLF·헤더 일치) | `python -I scripts/lib/tsv_log.py append <log.tsv> --header ... --rows <rows.tsv>` |
   | Unity/Utage 텍스트(TSV·시나리오 번들)·보조 클래스·TMP 폰트·il2cpp 리터럴 | `engines/unity/tools/` `utage_text.py` / `supp_text.py` / `unity_font.py` / `meta_literals.py`, bulk 어댑터 `unity_adapter.py` |
   | M2(PSB/mdf) 아카이브·PSB·텍스트·이미지 | `engines/m2-psb/tools/` `m2arc.py` / `psb.py` / `m2img.py`, bulk 어댑터 `m2_adapter.py` (키는 경로로만 전달) |
   | 타이틀 존 이동 (재분석 지점 검사·같은 볼륨 이동·레지스트리 경로/상태 갱신·registry:check) | `npm run title:move -- --titles-root <_titles> --tid <TID> --to _complete --status complete` |
@@ -41,6 +56,8 @@ description: "Orchestrate a fail-closed Korean game-localization workflow across
   UABEA·AssetStudio 등), 공용 스크립트 복사본은 원본 위치(워크스페이스 `_tools/`, 이 저장소)에서 경로로 실행한다.
   꼭 필요한 경우(타이틀 전용으로 패치한 빌드가 런타임 증거인 경우 등)에만 사본을 두고, 이유·원본 경로·SHA-256을
   타이틀 `HANDOFF.md`에 적는다. 그 필요가 끝나면(릴리스 후) 정리 대상이다.
+- 타이틀을 옮기기 전에 그 타이틀 안으로 `cd`하지 않는다. 에이전트·세션·터미널의 현재 폴더나 열린 탐색기 창이 타이틀
+  안에 있으면 `title:move`가 EPERM으로 실패한다. 실패하면 도구가 원인과 파일을 잡은 프로세스(Restart Manager)를 출력한다.
 
 ## 0. 환경과 안전
 

@@ -43,6 +43,9 @@ STYLE을 따르고 `$GT_HOME/common/image-translation-contract.md`를 적용한�
 조판(`origin=agent-typeset`, 엔진 조판 도구 포함)의 지우기 박스·마스크는 눈대중 좌표가 아니라 **원문 glyph 픽셀
 bounds + 여백**(외곽선·그림자·발광·AA 폭 이상)에서 만든다. 박스가 첫 글자 안쪽에서 시작하면 그 글자 획이 남는다.
 Unity `unity_image.py`의 badge/page 모드는 spec `dilate` 열로 지우기 마스크를 키워 남은 발광·AA 테두리를 덮는다.
+부드러운 발광(glow)이 있는 원본은 `glow=auto`(unity_image·typeset_spec)로 발광을 측정해 다시 그린다. 고정 색 띠로
+흉내 내지 않는다. 기울어진 글자는 `rot`, 먹 블록 속 글자는 unity_image erase `ink`를 쓴다. 쌍둥이 언어판의 글자 없는 판은
+`scripts/image/image_fx.py twinclean`, 흰 바탕 로고의 알파 마스크는 `image_fx.py logomask`로 만든다(타이틀용 임시 스크립트 금지).
 렌더 뒤 마스크 밖에 원문 글자 픽셀이 남았는지 잔상 검사를 하고, 남으면 박스·`dilate`를 고쳐 다시 렌더한다.
 
 - **원문 글자 폭 안에 넣기**: 일부 UI 스프라이트(옵션 항목·이름 라벨 등)는 게임이 원문 글자 폭만큼만 잘라 그린다.

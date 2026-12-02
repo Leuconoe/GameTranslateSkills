@@ -32,6 +32,16 @@ Spec columns: key status mode tex_id box also tex_id_p2 ja ko font fill bands tb
   `col` does the same per column, for a plate whose colour/alpha fades horizontally (e.g. a gradient caption strip))
   [clip] (badge/page: `diamond[:INSET]` limits the erase mask and the plate-colour sample to the box's inscribed
   diamond shrunk by INSET px, for diamond name plates whose outline/outside must stay untouched; box = whole plate)
+  [erase=ink[:#rrggbb]] (badge: lettering drawn on / cut out of ink blocks over transparency, e.g. white kana on black
+  brush blocks: ink colour = the most common opaque colour (or given), mask = visible pixels differing from it by >
+  `thr`, filled with the ink colour (alpha kept); the Korean is then typeset over the blocks)
+  [glow] (sticker/rect/badge: `#rrggbb[aa]:sigma[:gain]` renders a gaussian halo under the text, gain default 2;
+  `auto` measures it on the source (image_fx.fit_glow: alpha falloff on transparent sprites, colour falloff on an
+  opaque plate) and fits fill/bands on the hard core only, so a soft glow is no longer read as a hard outline band;
+  `none` = off. Empty = old behaviour; render_log then carries `glow_hint` when the source has a soft halo)
+  [rot] (text modes: counter-clockwise degrees (+-90 = vertical column, fitted in the swapped box), the rotated text is
+  scaled back into the box; `auto` = angle and text rect from the erase mask's min-area rect (tilted sticky notes,
+  name tags), `auto:DEG` = fixed angle, rect fitted along it)
   status typeset (primary box + `also` copies; secondary uses `tex_id_p2` via LOCATE), typeset_p1 (primary only),
   typeset_p2 (secondary only, explicit box); other statuses are inventory only.
   mode sticker|rect|badge|page (erase + typeset `ko`), logo (`ko` = PNG fitted to the box content alpha bbox;
@@ -61,6 +71,8 @@ from ucommon import UnityPy, base_root, overlay_root  # noqa: E402  (sets sys.pa
 import numpy as np  # noqa: E402
 import cv2  # noqa: E402
 from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+sys.path.insert(1, str(Path(__file__).resolve().parents[3] / 'scripts' / 'image'))
+import image_fx  # noqa: E402
 
 LOC_GATE = 0.90
 BLOCK_BYTES = 16  # UnityPy TEXTURE_FORMAT_BLOCK_SIZE_MAP blocks are 16 bytes (ASTC/BC7 4x4.., RGBA32 4x1)
@@ -350,10 +362,17 @@ def fit_font(path, lines, maxw, maxh, sw, size0):
     return ImageFont.truetype(path, 6)
 
 
-def draw_text(canvas, box, text, font_path, fill, bands, size0=None, align='center', sx=1.0):
+def draw_text(canvas, box, text, font_path, fill, bands, size0=None, align='center', sx=1.0, glow=None, rot=0.0,
+              clip=None, rot_fit=True):
     """render text (\\n = line break) centred in box onto an RGBA ndarray canvas (in place, alpha-over).
-    bands = [(colour, width)] outermost first, drawn as nested strokes under the fill."""
+    bands = [(colour, width)] outermost first, drawn as nested strokes under the fill.
+    glow = (rgba, sigma, gain): gaussian halo of the text alpha under it, limited to clip (x, y, w, h).
+    rot = counter-clockwise degrees: fitted unrotated (+-90 in the swapped box), rotated, centred on the box and, with
+    rot_fit, scaled back into it."""
     x, y, w, h = box
+    w0, h0 = w, h
+    if rot % 180 == 90:
+        w, h = h, w
     lines = text.split('\\n')
     SS = 4
     sw = sum(b[1] for b in bands)
@@ -381,8 +400,28 @@ def draw_text(canvas, box, text, font_path, fill, bands, size0=None, align='cent
     if len(ys):
         L = Image.fromarray(np.roll(np.asarray(L), (L.height - (ys[-1] + ys[0])) // 2, axis=0))
     L = L.resize((max(1, round(L.width / SS * sx)), L.height // SS), Image.LANCZOS)
+    pos = (x + (w - L.width) // 2, y - pad)
+    if rot:
+        L = L.rotate(rot, Image.BICUBIC, expand=True)
+        L = L.crop(L.getchannel('A').getbbox() or (0, 0, 1, 1))
+        k = min(1.0, w0 / L.width, h0 / L.height) if rot_fit else 1.0
+        if k < 1.0:
+            L = L.resize((max(1, round(L.width * k)), max(1, round(L.height * k))), Image.LANCZOS)
+        pos = (x + (w0 - L.width) // 2, y + (h0 - L.height) // 2)
     tmp = Image.new('RGBA', (canvas.shape[1], canvas.shape[0]), (0, 0, 0, 0))
-    tmp.paste(L, (x + (w - L.width) // 2, y - pad))
+    tmp.paste(L, pos)
+    if glow:
+        ta = np.asarray(tmp)[:, :, 3]
+        ys, xs = np.nonzero(ta)
+        cx, cy, cw, ch = clip or (0, 0, canvas.shape[1], canvas.shape[0])
+        rr = int(3 * glow[1]) + 1
+        if len(ys):
+            gx0, gy0 = max(cx, xs.min() - rr), max(cy, ys.min() - rr)
+            gx1, gy1 = min(cx + cw, xs.max() + 1 + rr), min(cy + ch, ys.max() + 1 + rr)
+            if gx0 < gx1 and gy0 < gy1:
+                gl = image_fx.glow_layer(ta[gy0:gy1, gx0:gx1] / 255.0, glow)
+                reg = Image.fromarray(np.ascontiguousarray(canvas[gy0:gy1, gx0:gx1]))
+                canvas[gy0:gy1, gx0:gx1] = np.asarray(Image.alpha_composite(reg, Image.fromarray(gl)))
     canvas[:] = np.asarray(Image.alpha_composite(Image.fromarray(canvas), tmp))
 
 
@@ -555,6 +594,37 @@ def badge_mask(sub, bgc, thr, dilate=1):
     return cv2.dilate(m, np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)).astype(bool)
 
 
+def ink_mask(sub, thr, dilate=1, inkc=None):
+    """erase=ink: ink colour = median of the most common opaque colour bin (or inkc); mask = visible pixels differing
+    from it by > thr, grown by `dilate` px but kept on visible pixels. Returns (mask, ink rgb)."""
+    vis = sub[:, :, 3] > 0
+    if inkc is None:
+        px = sub[sub[:, :, 3] > 200][:, :3].astype(int)
+        assert len(px), 'erase=ink: no opaque pixel in the box'
+        u, n = np.unique(px // 8, axis=0, return_counts=True)
+        inkc = np.median(px[(px // 8 == u[n.argmax()]).all(1)], axis=0)
+    inkc = np.rint(np.asarray(inkc, float)).astype(int)
+    m = (np.abs(sub[:, :, :3].astype(int) - inkc).max(axis=2) > thr) & vis
+    m = cv2.dilate(m.astype(np.uint8), np.ones((2 * dilate + 1, 2 * dilate + 1), np.uint8)).astype(bool) & vis
+    return m, inkc
+
+
+def text_rect(mask, ang=None):
+    """a tilted text line in a mask -> ((cx, cy), (length, thickness), counter-clockwise degrees). Without ang:
+    cv2.minAreaRect, long side = text direction, angle folded into [-90, 90); with ang: the rect along that angle."""
+    pts = np.column_stack(np.nonzero(mask))[:, ::-1].astype(np.float32)
+    if ang is None:
+        (cx, cy), (rw, rh), t = cv2.minAreaRect(pts)
+        if rw < rh:
+            rw, rh, t = rh, rw, t - 90
+        return (float(cx), float(cy)), (float(rw) + 1, float(rh) + 1), float((-t + 90) % 180 - 90)
+    th = np.deg2rad(-ang)  # image y points down: a counter-clockwise text line has a negative image angle
+    u, v = np.array([np.cos(th), np.sin(th)]), np.array([-np.sin(th), np.cos(th)])
+    pu, pv = pts @ u, pts @ v
+    c = u * (pu.min() + pu.max()) / 2 + v * (pv.min() + pv.max()) / 2
+    return (float(c[0]), float(c[1])), (float(np.ptp(pu)) + 1, float(np.ptp(pv)) + 1), float(ang)
+
+
 def row_fill(sub, mask, bgc):
     """erase=row: masked pixels take the per-channel median of the unmasked pixels of the same row (scanline/stripe
     plates keep their stripes; inpaint smears them into blotches). A row with no plate pixel takes the plate median
@@ -595,6 +665,8 @@ def apply_row(a, r, box, it, fonts):
         n = int((sub != im).any(axis=2).sum())
         sub[:] = im
         return dict(fill='-', bands='-', cleared=n)
+    src, plate = sub.copy(), None  # source pixels for the glow fit; plate None = transparent sprite
+    region = np.ones(sub.shape[:2], bool)
     if mode == 'sticker':
         # every alpha component whose bbox lies inside the box is the JA lettering + its effects
         m = (sub[:, :, 3] > 0).astype(np.uint8)
@@ -606,6 +678,7 @@ def apply_row(a, r, box, it, fonts):
                 mask |= lab == i
         fill, bands = fit_bands(sub, mask)
         sub[mask] = 0
+        region = mask
     elif mode == 'rect':  # transparent lettering whose glow touches a neighbour: clear the whole declared rect
         mask = sub[:, :, 3] > 0
         fill, bands = fit_bands(sub, mask)
@@ -620,9 +693,19 @@ def apply_row(a, r, box, it, fonts):
             inside = dd <= 1
             bd = sub[inside & (dd > 0.97)].astype(int)
         bgc = np.median(bd, axis=0)
-        mask = badge_mask(sub, bgc, int(r.get('thr') or 48), int(r.get('dilate') or 1)) & inside
+        er = r.get('erase') or ''
+        if er.startswith('ink'):  # lettering on ink blocks over transparency: mask = visible non-ink pixels
+            mask, inkc = ink_mask(sub, int(r.get('thr') or 48), int(r.get('dilate') or 1),
+                                  hexc(er[4:]) if er[3:4] == ':' else None)
+            mask &= inside
+        else:
+            mask = badge_mask(sub, bgc, int(r.get('thr') or 48), int(r.get('dilate') or 1)) & inside
+            plate = bgc[:3] if bgc[3] >= 128 else None
+        region = inside
         fill, bands = fit_bands(sub, mask)
-        if r.get('erase') == 'row':  # horizontally striped plate: each masked pixel = median of its row's plate pixels
+        if er.startswith('ink'):
+            sub[mask, :3] = inkc
+        elif r.get('erase') == 'row':  # horizontally striped plate: each masked pixel = median of its row's plate pixels
             row_fill(sub, mask, bgc)
         elif r.get('erase') == 'col':  # horizontal gradient plate: median of the column's plate pixels (incl. alpha)
             row_fill(sub.transpose(1, 0, 2), mask.T, bgc)
@@ -639,6 +722,28 @@ def apply_row(a, r, box, it, fonts):
             bands = []
     else:
         raise SystemExit('bad mode ' + mode)
+    info, glow, gs = {}, None, (r.get('glow') or '').strip()
+    if gs not in ('', 'auto', 'none'):
+        glow = image_fx.parse_glow(gs)
+    elif gs != 'none' and mode != 'page' and mask.any():
+        try:  # soft halo on the source: hard core = opaque ink (transparent sprite) or the fill colour (opaque plate)
+            ink = mask & ((src[:, :, 3] >= 250) if plate is None else
+                          (np.abs(src[:, :, :3].astype(int) - np.array(fill)).max(axis=2) < 48))
+            fg = image_fx.fit_glow(src, ink, region, plate)
+        except Exception as e:  # noqa: BLE001 - the hint is advisory; it must never break a render
+            if gs == 'auto':
+                raise
+            fg, info['glow_hint'] = None, 'error: %s' % e
+        if fg and fg['soft']:
+            if gs == 'auto':
+                glow = fg['glow']
+                fill, bands = fit_bands(src, ink) if plate is None else (fill, [])
+            else:
+                info['glow_hint'] = image_fx.fmt_glow(fg['glow'])
+        elif gs == 'auto':
+            info['glow'] = 'none (no soft halo)'
+    if glow:
+        info['glow'] = image_fx.fmt_glow(glow)
     if r.get('fill'):
         fill = hexc(r['fill'])
     if r.get('bands'):
@@ -647,15 +752,24 @@ def apply_row(a, r, box, it, fonts):
     if r.get('tbox'):
         dx, dy, dw, dh = box_of(r['tbox'])
         tb = (x + dx, y + dy, dw, dh)
+    rs, rot, rot_fit = (r.get('rot') or '').strip(), 0.0, True
+    if rs.startswith('auto'):  # tilted lettering: fit the text into the mask's text rect, rotated to its angle
+        (cx, cy), (rw, rh), rot = text_rect(mask, float(rs[5:]) if rs[4:5] == ':' else None)
+        tb = (x + int(round(cx - rw / 2)), y + int(round(cy - rh / 2)), max(1, int(round(rw))), max(1, int(round(rh))))
+        rot_fit = False
+        info['rot'] = round(rot, 1)
+    elif rs:
+        rot = float(rs)
     # translucent lettering (e.g. an inactive label = white at 50% alpha): keep the source's core opacity
     core = float(np.percentile(orig_a[mask], 95)) if mode in ('sticker', 'rect') and mask.any() else 255.0
     dst = a if core >= 230 else np.zeros_like(a)
     draw_text(dst, tb, r['ko'], fonts[r.get('font') or 'NSR-EB'], fill, bands,
-              int(r['size']) if r.get('size') else None, r.get('align') or 'center', float(r.get('sx') or 1.0))
+              int(r['size']) if r.get('size') else None, r.get('align') or 'center', float(r.get('sx') or 1.0),
+              glow=glow, rot=rot, clip=box, rot_fit=rot_fit)
     if dst is not a:
         dst[:, :, 3] = np.rint(dst[:, :, 3] * (core / 255.0)).astype(np.uint8)
         a[:] = np.asarray(Image.alpha_composite(Image.fromarray(a), Image.fromarray(dst)))
-    return dict(fill='#%02x%02x%02x' % fill, bands=fmt_bands(bands), cleared=int(mask.sum()))
+    return dict(fill='#%02x%02x%02x' % fill, bands=fmt_bands(bands), cleared=int(mask.sum()), **info)
 
 
 def missing_assets(r, it):
@@ -1230,6 +1344,64 @@ def selftest():
     recomp(out2, J, K, 0.3, 1.0, unk_a=0.3, grow=3)
     assert (out2[:18] == comp[:18]).all() and (out2[:, :28] == comp[:, :28]).all()
     assert (out2[22:38, 29:32] != comp[22:38, 29:32]).any() and (out[22:38, 29:32] == comp[22:38, 29:32]).all()
+    # text_rect: a bar rising 30 deg to the right (counter-clockwise)
+    bar = np.zeros((100, 100), bool)
+    for s_ in np.arange(-30, 30.5, 0.5):
+        for t_ in np.arange(-5, 5.5, 0.5):
+            bar[int(round(50 - s_ * 0.5 + t_ * 0.866)), int(round(50 + s_ * 0.866 + t_ * 0.5))] = True
+    (cx_, cy_), (ln, tk), ang = text_rect(bar)
+    assert abs(ang - 30) < 2 and abs(ln - 61) < 3 and abs(tk - 11) < 3 and abs(cx_ - 50) < 1, (ang, ln, tk, cx_)
+    (_, _), (ln2, tk2), ang2 = text_rect(bar, 30)
+    assert ang2 == 30 and abs(ln2 - 61) < 3 and abs(tk2 - 11) < 3, (ln2, tk2)
+    # erase=ink mask: white letter + grey AA rim on a black block over transparency; never grows into transparency
+    blk = np.zeros((12, 30, 4), np.uint8)
+    blk[1:11, 2:28] = (0, 0, 0, 255)
+    blk[4:8, 10:20] = (255, 255, 255, 255)
+    blk[3, 10:20] = (128, 128, 128, 255)
+    mk, inkc = ink_mask(blk, 48, 1)
+    assert list(inkc) == [0, 0, 0] and mk[4:8, 10:20].all() and mk[3, 10:20].all() and not mk[0].any() and mk.sum() == 84
+    fonts = [p for p in (os.environ.get('GT_TEST_FONT'), 'E:/NSW/_tools/_fonts/NotoSansKR-Bold.ttf',
+                         'C:/Windows/Fonts/malgunbd.ttf') if p and os.path.exists(p)]
+    if not fonts:
+        print('unity_image selftest: no Korean TTF (GT_TEST_FONT) - glow/rot render checks skipped')
+    else:
+        F = {'K': fonts[0]}
+        # glow: dark core with a soft white alpha halo (sigma 3, gain 1.5). The ring fit reads the halo as a hard band
+        # (old behaviour kept, hint logged); glow=auto fits the core only and renders a soft halo again
+        gcore = np.zeros((40, 120), bool)
+        gcore[15:25, 20:100] = True
+        sp = np.zeros((40, 120, 4), np.uint8)
+        sp[..., :3] = 255
+        sp[..., 3] = np.rint(np.clip(1.5 * cv2.GaussianBlur(gcore.astype(np.float32), (0, 0), 3), 0, 1) * 255)
+        sp[gcore] = (10, 10, 10, 255)
+        rw_ = dict(key='g', mode='sticker', ko='가나', font='K')
+        s1, s2 = sp.copy(), sp.copy()
+        i1 = apply_row(s1, dict(rw_), (0, 0, 120, 40), '.', F)
+        i2 = apply_row(s2, dict(rw_, glow='auto'), (0, 0, 120, 40), '.', F)
+        assert i1['bands'] != 'none' and i1['glow_hint'].startswith('#ffffff:3:'), i1
+        assert i2['bands'] == 'none' and i2['fill'] == '#0a0a0a' and i2['glow'].startswith('#ffffff:3:'), i2
+        n1, n2 = (int(((s_[..., 3] > 20) & (s_[..., 3] < 200) & (s_[..., :3].min(2) > 200)).sum()) for s_ in (s1, s2))
+        assert n2 > 3 * n1, (n1, n2)  # soft white halo pixels vs the 1 px band's anti-aliased edge
+        i3 = apply_row(sp.copy(), dict(rw_, glow='#ff0000:2:1'), (0, 0, 120, 40), '.', F)
+        assert i3['glow'] == '#ff0000:2:1' and 'glow_hint' not in i3
+        # rot: the rotated line is taller than the flat one and stays inside the box
+        c0, c1 = np.zeros((80, 80, 4), np.uint8), np.zeros((80, 80, 4), np.uint8)
+        draw_text(c0, (0, 30, 80, 20), '가나다', fonts[0], (255, 255, 255), [])
+        draw_text(c1, (0, 30, 80, 20), '가나다', fonts[0], (255, 255, 255), [], rot=45, rot_fit=False)
+        h0_, h1_ = (np.ptp(np.nonzero(c[..., 3].any(1))[0]) for c in (c0, c1))
+        assert h1_ > h0_ + 15 and c0[:28].sum() == 0, (h0_, h1_)
+        # rot=auto on a plate: the dark tilted bar is erased and the Korean is drawn along it
+        pl2 = np.full((100, 100, 4), 200, np.uint8)
+        pl2[bar] = (20, 20, 20, 255)
+        i4 = apply_row(pl2, dict(key='r', mode='badge', ko='가나다', font='K', rot='auto', erase='inpaint', bands='none'),
+                       (0, 0, 100, 100), '.', F)
+        dk = np.nonzero((pl2[..., 0] < 100).any(1))[0]
+        assert abs(i4['rot'] - 30) < 2 and np.ptp(dk) > 16, (i4, np.ptp(dk))
+        # erase=ink through apply_row: the white letter becomes ink, the new text is typeset over the block
+        b2 = blk.copy()
+        i5 = apply_row(b2, dict(key='i', mode='badge', ko='가', font='K', erase='ink', fill='#ffffff', bands='none'),
+                       (0, 0, 30, 12), '.', F)
+        assert i5["cleared"] == 84 and (b2[5, 3] == (0, 0, 0, 255)).all() and (b2[4:8, 10:20, :3] < 250).any(), i5
     print('unity_image selftest OK')
     return 0
 

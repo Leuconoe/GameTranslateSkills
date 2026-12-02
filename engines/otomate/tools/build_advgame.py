@@ -2,6 +2,7 @@
 LZ4 re-compressed) + Hangul atlas cells in the font CPK, with static proofs. FFU titles use build_layeredfs.py.
 
 usage: python -I -X utf8 build_advgame.py <P> <title_adapter.py> <out_name> [--rows <tsv>] [--map <tsv>] [--uncompressed]
+                                          [--images <dir of translated texture entries for the font CPK, e.g. 00224.bin>]
   title adapter: A = otomate_adapter.AdvGame(...) and FONT = dict(cpk='romfs_original/system.cpk', tree='cpk/system',
                  faces=[(name, [page entry names], cell px, advance px), ...], ttf=<OFL ttf>, refs='国口漢一')
                  optional EXEFS_PATCH = '<P-relative TSV>' (otomate_adapter.exefs_patch_load: verified title code/data
@@ -44,6 +45,7 @@ ap.add_argument('name')
 ap.add_argument('--rows')
 ap.add_argument('--map')
 ap.add_argument('--uncompressed', action='store_true')
+ap.add_argument('--images', help='dir of translated texture entries (<entry name> files) replacing font-CPK entries')
 a = ap.parse_args()
 P, ADP = Path(a.P), Path(a.adapter)
 spec = importlib.util.spec_from_file_location(ADP.stem, ADP)
@@ -155,6 +157,15 @@ for f, (n, pages, cs, _) in zip(faces, FONT['faces']):
             (WRK / 'pages' / pn).write_bytes(repl[pn])
     rep['faces'][n] = dict(prm, pages_changed=[pn for pn in pages if pn in repl])
 src_cpk = EXT / FONT['cpk']
+if a.images:  # translated UI textures: whole-entry replacements for the font CPK (not glyph pages)
+    names = {e['name'] for e in cpk.entries(str(src_cpk))[1]}
+    font_pages = {p for _, pages, _, _ in FONT['faces'] for p in pages}
+    imgs = sorted(p for p in Path(a.images).iterdir() if p.is_file())
+    for p in imgs:
+        assert p.name in names and p.name not in font_pages, ('image entry', p.name)
+        repl[p.name] = p.read_bytes()
+        (WRK / 'pages' / p.name).write_bytes(repl[p.name])
+    rep['images'] = dict(dir=str(a.images), entries={p.name: sha(repl[p.name]) for p in imgs})
 dst = OUT / 'romfs' / Path(FONT['cpk']).relative_to('romfs_original')
 dst.parent.mkdir(parents=True, exist_ok=True)
 dst.write_bytes(cpk.repack(str(src_cpk), repl))

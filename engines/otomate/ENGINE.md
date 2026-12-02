@@ -80,6 +80,8 @@ python -I tools/cpk.py verify <cpk> <root> [...]
   Medium matched NORN9 ink). Scripts keep real UTF-8 Hangul. `advfont.py selftest <exefs/main> <ktx...>`.
 - Build: `tools/build_advgame.py <P> <title adapter> <out name> [--rows tsv]` (title adapter `A` + `FONT` config) ->
   packs + font CPK + exefs/main (original NSO header, LZ4 + hash flags kept, hashes recomputed); proofs as in its docstring.
+  `--images <dir>`: translated UI texture entries (`<entry name>` files, e.g. `00224.bin`) replace whole font-CPK entries;
+  a name must exist in the CPK and must not be a glyph page (sha256 per entry in the build report).
 - Save/load preview truncation counts UTF-8 characters (no VB-style byte cut).
 - Runtime trap (NORN9 Eden r1, 2026-11-27): besides the patched U->SJIS table, every text path (layout, name plate,
   name entry) also converts each char through the SDK (UTF-8 -> UTF-16 -> SJIS with the SDK's own JIS table) only to

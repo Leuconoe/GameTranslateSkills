@@ -40,6 +40,12 @@ Spec TSV (header row required; `#` lines ignored). One row = one source-text reg
   lalign        optional alignment of the lines of a multi-line block: c (default) | l | r
   box           optional 'x0,y0,x1,y1' virtual text box: the text is fitted/aligned in it and drawn clipped to
                 the roi (a plate sliding across an animation-frame edge shows the same partly cut-off text)
+  glow          optional soft halo under the text: '#rrggbb[aa]:sigma[:gain]' (gain default 2) | auto (image_fx.fit_glow
+                measures colour/sigma/gain on the source around the detected core before erasing: alpha falloff on a
+                transparent roi, colour falloff on an opaque one; `detect` must catch the glyph core only, e.g. alpha:250,
+                and `pad` must cover the halo) | '-'. The halo is drawn only inside the roi
+  fill2         optional second fill colour for the lower half of the text block (two-tone header lettering)
+  shadow        optional offset copy under the text: '#rrggbb[aa]:dx:dy' (drop shadow / offset highlight)
 Report: per row the detected bbox, erase box, residual (detector hits left inside the erased box), font size used,
 squeeze, colours, fit; the run fails (exit 1) on overflow or residual > 0 unless the row has detect=all / erase=none.
 """
@@ -53,7 +59,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[3] / 'scripts' / 'image'))
 import raster_typeset as R  # noqa: E402
+import image_fx  # noqa: E402
 
 COLS = ['x0', 'y0', 'x1', 'y1', 'ko', 'font', 'size', 'fill', 'stroke', 'stroke_w', 'detect', 'thr', 'erase', 'pad',
         'align', 'valign', 'squeeze', 'dx', 'dy']
@@ -245,6 +253,16 @@ def apply(a, rows):
         sf, so = R.sample_colors(a, raw) if 'auto' in (fill, stroke) else (None, None)
         fill = (tuple(sf) if sf else (255, 255, 255, 255)) if fill == 'auto' else _col(fill)
         stroke = (tuple(so) if so else None) if stroke == 'auto' else _col(stroke)
+        gs, glow = (g.get('glow') or '-').strip(), None
+        if gs == 'auto':  # measure the source halo around the detected core before it is erased
+            sub, ink = a[roi[1]:roi[3], roi[0]:roi[2]].copy(), raw[roi[1]:roi[3], roi[0]:roi[2]]
+            plate = None if (sub[..., 3] < 250).any() else np.median(
+                np.r_[sub[0], sub[-1], sub[:, 0], sub[:, -1]][:, :3], axis=0)
+            fg = image_fx.fit_glow(sub, ink & (sub[..., 3] >= 250) if plate is None else ink, np.ones(ink.shape, bool), plate)
+            r['glow_fit'] = fg and dict(glow=image_fx.fmt_glow(fg['glow']), err=fg['err'], soft=fg['soft'])
+            glow = fg['glow'] if fg and fg['soft'] else None
+        elif gs not in ('', '-', 'none'):
+            glow = image_fx.parse_glow(gs)
         if er.startswith('flat:'):
             m = _mask(a, roi, det, thr, pad)
             a[m] = _col(er[5:])
@@ -277,9 +295,17 @@ def apply(a, rows):
             bw, bh = fb[2] - fb[0], fb[3] - fb[1]
             if rot % 180 == 90:  # +-90: vertical text (a column read top-down / bottom-up) -> fit in the swapped box
                 bw, bh = bh, bw
+            pitch, lal = float(g.get('pitch') or 1.45), (g.get('lalign') or 'c').strip()
             img, size, k = _fit(lines, _font(g['font']), int(g['size']), fill or (0, 0, 0, 0), stroke, sw,
-                                bw, bh, float(g.get('squeeze') or 0.8),
-                                float(g.get('pitch') or 1.45), (g.get('lalign') or 'c').strip())
+                                bw, bh, float(g.get('squeeze') or 0.8), pitch, lal)
+            f2 = _col(g.get('fill2') or '-')
+            if f2:  # two-tone: the same render in fill2 replaces the lower half of the block
+                from PIL import Image
+                img2 = _render(lines, _font(g['font']), size, f2, stroke, sw, round(size * pitch), lal)
+                if img2.shape != img.shape:  # the squeezed fit: same resize as _fit
+                    img2 = np.array(Image.fromarray(img2, 'RGBA').resize((img.shape[1], img.shape[0]), Image.LANCZOS))
+                img = img.copy()
+                img[img.shape[0] // 2:] = img2[img.shape[0] // 2:]  # split at the block middle (one-line headers)
             if rot:  # counter-clockwise degrees, for text on a tilted plate (fit is checked before rotation)
                 from PIL import Image
                 img = np.array(Image.fromarray(img, 'RGBA').rotate(rot, Image.BICUBIC, expand=True))
@@ -292,15 +318,67 @@ def apply(a, rows):
                         (max(1, int(img.shape[1] * k2)), max(1, int(img.shape[0] * k2))), Image.LANCZOS))
                     k = round(k * k2, 3)
             dx, dy = int(g.get('dx') or 0), int(g.get('dy') or 0)
+            sh = (g.get('shadow') or '-').strip()
+            fx, ox, oy = None, 0, 0
+            if glow or sh not in ('', '-'):  # the core keeps its aligned position; halo/shadow are clipped to the roi
+                fx, (ox, oy) = _fx(img, glow, None if sh in ('', '-') else sh)
+                r.update(glow=glow and image_fx.fmt_glow(glow), shadow=sh)
+            al, va = g['align'] or 'c', g['valign'] or 'c'
             if vb:  # virtual text box (may lie partly outside roi / the image): fit + align in vb, draw only inside roi
-                r['placed'] = _place_clip(a, img, roi, (vb[0] + dx, vb[1] + dy, vb[2] + dx, vb[3] + dy),
-                                          g['align'] or 'c', g['valign'] or 'c')
+                if fx is None:
+                    r['placed'] = _place_clip(a, img, roi, (vb[0] + dx, vb[1] + dy, vb[2] + dx, vb[3] + dy), al, va)
+                else:  # the box grown by the fx margins aligns fx exactly where the core alone would be
+                    mr, mb = fx.shape[1] - img.shape[1] - ox, fx.shape[0] - img.shape[0] - oy
+                    px, py = _place_clip(a, fx, roi, (vb[0] + dx - ox, vb[1] + dy - oy, vb[2] + dx + mr, vb[3] + dy + mb),
+                                         al, va)
+                    r['placed'] = (px + ox, py + oy)
             else:
                 anchor = (bb[0] + dx, bb[1] + dy, bb[2] + dx, bb[3] + dy)
-                r['placed'] = R.place(a, img, roi, anchor, g['align'] or 'c', g['valign'] or 'c')
+                if fx is None:
+                    r['placed'] = R.place(a, img, roi, anchor, al, va)
+                else:
+                    px, py = _pos(a, img, roi, anchor, al, va)
+                    _place_clip(a, fx, roi, (px - ox, py - oy, px - ox + fx.shape[1], py - oy + fx.shape[0]), 'l', 't')
+                    r['placed'] = (px, py)
             r.update(size=size, squeeze=k, ink=list(img.shape[1::-1]), fill=fill, stroke=stroke)
         rep.append(r)
     return rep
+
+
+def _fx(img, glow=None, shadow=None):
+    """text RGBA -> (RGBA with an offset shadow copy and/or a glow under it, (ox, oy) of the text inside it)"""
+    from PIL import Image
+    h, w = img.shape[:2]
+    sc, sx, sy = None, 0, 0
+    if shadow:
+        c, sx, sy = shadow.split(':')
+        sc, sx, sy = _col(c), int(sx), int(sy)
+    p = int(3 * glow[1]) + 1 if glow else 0
+    ox, oy = p + max(0, -sx), p + max(0, -sy)
+    out = Image.new('RGBA', (w + 2 * p + abs(sx), h + 2 * p + abs(sy)))
+    if sc:
+        s = np.zeros((h, w, 4), np.uint8)
+        s[..., :3] = sc[:3]
+        s[..., 3] = img[..., 3].astype(int) * sc[3] // 255
+        out.alpha_composite(Image.fromarray(s, 'RGBA'), (ox + sx, oy + sy))
+    out.alpha_composite(Image.fromarray(np.ascontiguousarray(img), 'RGBA'), (ox, oy))
+    o = np.array(out)
+    if glow:
+        gl = Image.fromarray(image_fx.glow_layer(o[..., 3] / 255.0, glow), 'RGBA')
+        gl.alpha_composite(Image.fromarray(o, 'RGBA'))
+        o = np.array(gl)
+    return o, (ox, oy)
+
+
+def _pos(a, img, roi, anchor, align='c', valign='c'):
+    """the position R.place would give img (clamped into roi; Overflow when it does not fit), without drawing"""
+    x0, y0, x1, y1 = R._roi(a, roi)
+    h, w = img.shape[:2]
+    x = min(max({'c': (anchor[0] + anchor[2] - w) // 2, 'l': anchor[0], 'r': anchor[2] - w}[align], x0), x1 - w)
+    y = min(max({'c': (anchor[1] + anchor[3] - h) // 2, 't': anchor[1], 'b': anchor[3] - h}[valign], y0), y1 - h)
+    if x < x0 or y < y0:
+        raise R.Overflow(f'{w}x{h} does not fit roi {(x0, y0, x1, y1)}')
+    return x, y
 
 
 def _place_clip(a, img, roi, box, align='c', valign='c'):
@@ -536,6 +614,30 @@ def selftest():
                                           'none', '0', 'c', 'c', '0.8', '0', '0', '-90']))]
         rep = apply(tall, rows)
         assert rep[0]['size'] >= 16 and (tall[..., 0] > 200).any(1).sum() > 40  # ink runs down the column
+        # glow=auto: dark lettering with a soft white alpha halo (sigma 3, gain 1.5) on a transparent sprite
+        import cv2
+        lab = Image.new('L', (200, 60))
+        ImageDraw.Draw(lab).text((30, 12), 'ABCD', font=ImageFont.truetype(fonts[0], 30), fill=255)
+        cm = np.array(lab) > 127
+        gs = np.zeros((60, 200, 4), np.uint8)
+        gs[..., :3] = 255
+        gs[..., 3] = np.rint(np.clip(1.5 * cv2.GaussianBlur(cm.astype(np.float32), (0, 0), 3), 0, 1) * 255)
+        gs[cm] = (10, 10, 10, 255)
+        gcols = COLS + ['glow']
+        rep = apply(gs, [dict(zip(gcols, ['0', '0', '200', '60', '가나다', fonts[0], '30', '#0a0a0a', '-', '0', 'alpha:250', '-',
+                                         'clear', '0', 'c', 'c', '0.8', '0', '0', 'auto']))])
+        gf = rep[0]['glow_fit']
+        assert gf['soft'] and gf['glow'].startswith('#ffffff:3:') and rep[0]['glow'] == gf['glow'], rep[0]
+        assert ((gs[..., 3] > 20) & (gs[..., 3] < 200) & (gs[..., :3].min(2) > 200)).sum() > 300  # halo re-rendered
+        # fill2 + shadow on an opaque plate: red top half, blue bottom half, white copy offset down-right
+        pl = np.full((60, 200, 4), (40, 80, 40, 255), np.uint8)
+        rep = apply(pl, [dict(zip(COLS + ['fill2', 'shadow'], ['10', '5', '190', '55', '가나다', fonts[0], '36', '#ff0000', '-',
+                                                               '0', 'all', '-', 'none', '0', 'c', 'c', '0.8', '0', '0',
+                                                               '#0000ff', '#ffffff:3:3']))])
+        red = np.nonzero(((pl[..., 0] > 200) & (pl[..., 2] < 60)).any(1))[0]
+        blue = np.nonzero(((pl[..., 2] > 200) & (pl[..., 0] < 60)).any(1))[0]
+        assert len(red) and len(blue) and red.mean() < blue.mean() and (pl[..., :3].min(2) > 230).sum() > 50, rep[0]
+        assert (pl[:5] == (40, 80, 40, 255)).all() and (pl[55:] == (40, 80, 40, 255)).all()  # nothing outside the roi
     print('typeset_spec selftest OK')
 
 

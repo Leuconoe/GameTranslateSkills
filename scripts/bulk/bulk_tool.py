@@ -78,6 +78,7 @@ Held rows: ids listed in HELD_FOR_USER.tsv (+ legacy HELD_ROWS.tsv `first<TAB>la
 Adapter (python file): SRC_REL; extract(src_root) -> iter of dict(source_file, source_key, ja, notes[, speaker][, en = reference text]);
   inject(rows, src_root, out_root) -> [rel paths] writing row['value']; read(roots, rows) -> [value at each row key]
   (roots = [overlay, src_root], first existing file wins; never filter by language); optional TOKEN regex;
+  optional configure(project_root) called before TOKEN is read (per-title settings, e.g. textasset bracket_tags);
   optional overlay_root(out) -> the dir inject actually writes (Unity: <out>/romfs), used for read-back.
 """
 import argparse
@@ -1684,6 +1685,8 @@ def main():
     WS_STRICT, CHARSET, KO_PUNCT = a.ws_strict, a.charset, a.ko_punct
     if a.adapter:
         ad = adapter(a.adapter)
+        if hasattr(ad, 'configure'):  # optional: the adapter reads per-title settings (e.g. its TOKEN) first
+            ad.configure(p.root)
         TOKEN = getattr(ad, 'TOKEN', TOKEN)
         WBR = getattr(ad, 'BREAK', WBR)
         CHARSET = CHARSET or getattr(ad, 'CHARSET', None)

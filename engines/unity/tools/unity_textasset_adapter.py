@@ -33,7 +33,9 @@ Codecs (row kind = first notes field; source_key = <assets file>|<path_id>|<unit
         tag:<k>:<attr> attribute of the k-th command line whose command is in kag.attrs (kind choice for seladd)
         Ordinals survive a changed line count; a value may never create or remove structure: message lines must stay
         text lines (no blank line, no leading `[` `;` `*` `【`), names hold no 【】/, quoted attrs no `"` `]`, unquoted
-        attrs no whitespace `"` `]`.  Inline `[...]` tags (e.g. `[主人公]`) are TOKENs.
+        attrs no whitespace `"` `]`.  Inline `[...]` tags (e.g. `[主人公]`) are TOKENs; config
+        "bracket_tags": "主人公|主人公愛称" (regex for the inside) limits that to the listed names, so displayed
+        bracketed text (`[人形]` labels) is translatable (default: every `[...]` span; bulk_tool reads it via configure).
   json  every string value whose last preceding key is in fields (tolerant scanner: raw LF/CR/TAB inside strings, as
         Unity MiniJSON/JsonUtility accept). Key json:<field>#<k> = k-th string value of that field name. A literal with
         raw LF/CRLF/TAB is shown with 2-char `\\n` / `\\t` (notes raw=lf|crlf) and written back raw; other literals keep
@@ -68,9 +70,32 @@ JSTR = re.compile(r'(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*')
 
 
 # ---------------- config / containers ----------------
+BRACKET_ANY = r'\[[^\[\]\n]*\]'
+TOKEN_DEFAULT = TOKEN
+
+
+def token_re(c):
+    """config "bracket_tags" = regex for the inside of the `[...]` spans that are tags (e.g. "主人公|主人公愛称");
+    other bracketed text is displayed text and translatable. Absent = every `[...]` span is a tag (default)."""
+    bt = c.get('bracket_tags')
+    if bt is None:
+        return TOKEN_DEFAULT
+    return re.compile(TOKEN_DEFAULT.pattern.replace(BRACKET_ANY, r'\[(?=[^\[\]\n]*\])(?:' + bt + r')\]', 1))
+
+
+def configure(project_root):
+    """bulk_tool hook (called before it reads TOKEN): apply the title config's bracket_tags"""
+    global TOKEN
+    p = Path(project_root) / '30_translation' / 'text' / 'textasset_table.json'
+    if p.exists():
+        TOKEN = token_re(json.loads(p.read_text(encoding='utf-8')))
+
+
 def cfg_of(src_root):
+    global TOKEN
     p = Path(src_root).resolve().parent.parent / '30_translation' / 'text' / 'textasset_table.json'
     c = json.loads(p.read_text(encoding='utf-8'))
+    TOKEN = token_re(c)
     c.setdefault('kag', {}).setdefault('attrs', {})
     c.setdefault('segments', [])
     c['sources'] = expand_globs(c['sources'], src_root)
@@ -759,6 +784,10 @@ def selftest():
         except SystemExit:
             pass
     assert TOKEN.findall('「[主人公愛称]、<b>x</b>\\t') == ['[主人公愛称]', '<b>', '</b>', '\\t']
+    # bracket_tags: only the listed `[...]` names are tags; a displayed `[label]` becomes translatable text
+    tk = token_re({'bracket_tags': '主人公|主人公愛称'})
+    assert tk.findall('[人偶]「[主人公愛称]、<b>x</b>%name%') == ['[主人公愛称]', '<b>', '</b>', '%name%']
+    assert tk.findall('[主人公][主人公X]') == ['[主人公]'] and token_re({}) is TOKEN_DEFAULT
     r = {'notes': 'msg;ta=x', 'ja': '「[主人公]。\\n　ね」'}
     p = probe(r, 3)
     assert all(line_kind(x) == 't' for x in p.split('\\n')) and '[主人公]' in p

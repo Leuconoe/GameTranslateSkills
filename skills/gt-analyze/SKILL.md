@@ -49,8 +49,8 @@ description: "Overall analysis entry stage for game localization: extract game f
 
 0.3. **이용등급 조사**: 이번 대상 판의 공식 이용등급(CERO·ESRB·PEGI·GRAC·IARC 등)을 출처로 확인해
    `PROJECT.md`에 `이용등급: <등급> (<기관>, <출처 URL>)`로 기록한다. 주요 등장인물의 공식 나이도 함께 적는다.
-   확인하지 못하면 `이용등급: unknown (<시도한 출처>)`로 둔다. 이 값이 번역 단계의 보류(HELD) 강도를 정한다
-   (`gt-text-translate` "번역 보류(HELD) 행과 사용자 인계"). 사용자에게 보고할 1단계 요약에도 등급과 나이를 넣는다.
+   확인하지 못하면 `이용등급: unknown (<시도한 출처>)`로 둔다. 이용등급은 번역 여부나 보류(HELD) 판단을 제한하지 않으며,
+   번역은 `gt-text-translate`의 좁은 안전 예외만 따른다. 사용자에게 보고할 1단계 요약에도 등급과 나이를 넣는다.
 
 1. **원본 인벤토리**: 원본 파일의 절대경로·크기·해시를 `00_source/SOURCE_INVENTORY.tsv`로
    기록 (컬럼: `path │ size │ sha256 │ 비고`). 원본은 이후 절대 수정·이동하지 않는다.

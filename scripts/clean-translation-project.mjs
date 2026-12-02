@@ -34,6 +34,7 @@ const canonicalFiles = new Set([
   path.join('30_translation', 'text', 'STYLE.md'),
   path.join('40_build', 'BUILD_MANIFEST.tsv'),
   path.join('50_test', 'TEST_LOG.md'),
+  path.join('50_test', 'BASE_BOOT_CHECK.md'),
   path.join('50_test', 'eden', 'SESSION.json'),
   path.join('50_test', 'eden', 'ARTIFACT_MANIFEST.tsv'),
   artifactIndexRelative,

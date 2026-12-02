@@ -69,7 +69,7 @@ function repeatedWorkProblems(rows, candidate) {
 }
 const canonicalProjectDirectories = new Set(['00_source', '10_extract', '20_reference', '30_translation', '40_build', '50_test', '60_release', '90_tools']);
 const canonicalTestDirectories = new Set(['screenshots', 'logs', 'eden', 'release-runtime', 'artifacts']);
-const canonicalTestFiles = new Set(['TEST_LOG.md', 'RELEASE_RUNTIME_QA.json']);
+const canonicalTestFiles = new Set(['TEST_LOG.md', 'RELEASE_RUNTIME_QA.json', 'BASE_BOOT_CHECK.md']); // BASE_BOOT_CHECK: gt-analyze
 const canonicalToolDirectories = new Set(['scripts', 'environment', 'cleanup', 'work', 'cleanup-archive']);
 const canonicalToolFiles = new Set(['PROJECT_ARTIFACT_MANIFEST.tsv', 'CLEANUP_PLAN.json', 'CLEANUP_INSTRUCTIONS.md']);
 const testLikeScript = /(?:^|[-_.])(test|qa|verify|probe|smoke|capture|audit)(?:[-_.]|$)/i;
@@ -193,7 +193,8 @@ export async function registerArtifact(projectRoot, input) {
   const repeated = repeatedWorkProblems(loaded.rows, row);
   if (repeated.length > 0) throw new Error(repeated[0]);
   const existing = await fs.readFile(loaded.indexPath, 'utf8');
-  const next = `${existing.trimEnd()}\n${artifactIndexHeader.map((column) => row[column]).join('\t')}\n`;
+  // strip trailing line breaks only: trimEnd() would also eat the last row's empty notes cell (its trailing tab)
+  const next = `${existing.replace(/(?:\r?\n)+$/, '')}\n${artifactIndexHeader.map((column) => row[column]).join('\t')}\n`;
   const temp = path.join(path.dirname(loaded.indexPath), `tmp-artifact-manifest-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   await fs.writeFile(temp, next, 'utf8');
   try {

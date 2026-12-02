@@ -1795,13 +1795,17 @@ test('project artifact manifest owns exports, translations, test artifacts, scri
       '--path', relative,
       '--producer', producer,
       '--status', status,
-      '--notes', 'fixture',
     ];
+    if (key !== 'test/probe') registerArgs.push('--notes', 'fixture'); // empty notes: the next append must keep its trailing tab
     if (reproduce) registerArgs.push('--reproduce-command', reproduce);
     assert.match(runNode('artifact-harness.mjs', registerArgs), /Registered:/);
   }
   const manifestPath = path.join(projectRoot, '90_tools', 'PROJECT_ARTIFACT_MANIFEST.tsv');
   assert.match(runNode('artifact-harness.mjs', ['--project-root', projectRoot]), /Indexed: 4; Managed files: 4; Issues: 0/);
+  // gt-analyze writes 50_test/BASE_BOOT_CHECK.md: a canonical test file, not a legacy artifact
+  await fs.writeFile(path.join(projectRoot, '50_test', 'BASE_BOOT_CHECK.md'), 'boot');
+  const { auditLegacyArtifactLayout } = await import('../scripts/lib/project-artifacts.mjs');
+  assert.deepEqual((await auditLegacyArtifactLayout(projectRoot)).filter((f) => f.path.startsWith('50_test/')), []);
 
   // Repeated-work guards: reuse lookup, no byte-identical copies, no second active run of the same work.
   assert.match(runNode('artifact-harness.mjs', ['--project-root', projectRoot, '--reuse-check',

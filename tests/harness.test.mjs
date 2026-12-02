@@ -709,6 +709,16 @@ test('NSW build and patch packaging creates only the canonical Korean-title/Titl
   // --legacy-name is the explicit opt-out to "<ID>.zip".
   assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot, '--legacy-name']), new RegExp(`PASS\\t.*[\\\\/]_release[\\\\/]${titleId}\\.zip\\t.*reused=true`));
 
+  // --source-dir: a build-id subfolder inside 40_build holding romfs/ packs the same bytes; outside 40_build or
+  // without a payload it fails closed.
+  const buildIdRoot = path.join(projectRoot, '40_build', 'build-0123abcd');
+  await fs.cp(romfsRoot, path.join(buildIdRoot, 'romfs'), { recursive: true });
+  assert.match(runNode('create-nsw-release.mjs', ['--project-root', projectRoot, '--legacy-name', '--source-dir', buildIdRoot]), /reused=true/);
+  assert.match(runNode('validate-nsw-release.mjs', ['--project-root', projectRoot, '--source-dir', buildIdRoot]), /PASS/);
+  assert.match(runNodeFailureOutput('create-nsw-release.mjs', ['--project-root', projectRoot, '--source-dir', tempRoot]), /must be inside/);
+  await fs.mkdir(path.join(projectRoot, '40_build', 'empty-build'));
+  assert.match(runNodeFailureOutput('create-nsw-release.mjs', ['--project-root', projectRoot, '--source-dir', path.join(projectRoot, '40_build', 'empty-build')]), /no romfs\/ or exefs\//);
+
   await fs.writeFile(path.join(romfsRoot, 'patch.gldelta'), 'forbidden');
   assert.match(runNodeFailureOutput('create-nsw-release.mjs', ['--project-root', projectRoot, '--replace']), /Forbidden non-LayeredFS release payload/);
   await fs.rm(tempRoot, { recursive: true, force: true });

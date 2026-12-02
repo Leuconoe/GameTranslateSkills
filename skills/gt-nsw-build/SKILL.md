@@ -32,7 +32,7 @@ NSW 패치의 입력·출력·ZIP root를 하나의 계약으로 강제한다. �
 | 항목 | exact 값 |
 |---|---|
 | 프로젝트 루트 | `<타이틀 루트>/_work/<BASE_TITLE_ID>` |
-| 유일한 입력 | `40_build/layeredfs/<BASE_TITLE_ID>/romfs/`, 선택적 `exefs/main` |
+| 유일한 입력 | `40_build/layeredfs/<BASE_TITLE_ID>/romfs/`, 선택적 `exefs/main`. 엔진 빌드 도구가 build-id 하위 폴더에 쓰면 `--source-dir <40_build 안의 폴더>`(그 아래 `romfs/`·`exefs/`)를 생성기와 검증기에 똑같이 넘긴다. `40_build` 밖이나 payload 없는 폴더는 거부된다 |
 | 유일한 ZIP | `<타이틀 루트>/_release/<한국어 제목> - <BASE_TITLE_ID> - <패치 버전>.zip` (기본값. `<BASE_TITLE_ID>.zip`은 `--legacy-name`일 때만) |
 | ZIP entry | `atmosphere/contents/<BASE_TITLE_ID>/romfs/<패치파일>`, 선택적 `atmosphere/contents/<BASE_TITLE_ID>/exefs/main` |
 | 생성기 | `$GT_HOME/scripts/create-nsw-release.mjs` |
@@ -58,6 +58,7 @@ NSW 패치의 입력·출력·ZIP root를 하나의 계약으로 강제한다. �
    - 플랫폼이 NSW인지, 프로젝트 디렉터리명·`PROJECT.md`·LayeredFS 경로의
      `BASE_TITLE_ID`가 exact 일치하는지 확인한다.
    - canonical RomFS가 존재하고 실제 패치 파일이 하나 이상인지 확인한다. ExeFS를 쓰면 같은 Title ID의 canonical `exefs/main`만 허용하고 NSO0와 원본/후보 해시·의존성을 확인한다.
+   - 원본 NSP/XCI를 nstool로 다시 확인할 때 Git Bash에서는 `MSYS_NO_PATHCONV=1`을 붙인다(가상 경로 `/1` 변환으로 빈 추출이 종료 코드 0으로 끝난다). PowerShell 실행이 기본이다.
    - NSP/XCI·키·펌웨어 등 금지 payload, link/reparse point, 다른 Title ID staging이 하나라도 있으면
       `BLOCKED`로 중단한다. 임의 후보 폴더에서 파일을 복구하거나 추측해 패키징하지 않는다.
    - 타이틀별 사용자가 전체 컨테이너 교체를 명시적으로 허용했다면, 수정된 RomFS

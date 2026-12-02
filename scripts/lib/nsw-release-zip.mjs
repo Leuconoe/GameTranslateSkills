@@ -205,6 +205,22 @@ export function isAocTitleIdOf(baseTitleId, aocTitleId) {
   return (base & 0xfffn) === 0n && index >= 1n && index <= 0xfffn;
 }
 
+// Release source roots: canonical <project>/40_build/layeredfs/<TID>/{romfs,exefs}, or --source-dir <dir> holding
+// romfs/ and/or exefs/ (engine build tools that write a build-id subfolder). The explicit dir must stay inside
+// <project>/40_build (fail closed: no source outside the title's own build tree, no source without a payload).
+export function nswSourceRoots(projectRoot, titleId, sourceDir = null) {
+  const buildRoot = path.resolve(projectRoot, '40_build');
+  const base = sourceDir ? path.resolve(sourceDir) : path.join(buildRoot, 'layeredfs', normalizeTitleId(titleId));
+  if (sourceDir) {
+    const rel = path.relative(buildRoot, base);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`--source-dir must be inside ${buildRoot}: ${base}`);
+    if (!fs.existsSync(path.join(base, 'romfs')) && !fs.existsSync(path.join(base, 'exefs'))) {
+      throw new Error(`--source-dir has no romfs/ or exefs/: ${base}`);
+    }
+  }
+  return { romfsRoot: path.join(base, 'romfs'), exefsRoot: path.join(base, 'exefs') };
+}
+
 // Canonical DLC overlays: <project>/40_build/layeredfs/<DLC TID>/romfs for DLC Title IDs of the base. Other Title ID
 // folders are ignored (as before), so a project without DLC staging packages exactly what it did before.
 export async function discoverAocRomfs(projectRoot, titleId) {

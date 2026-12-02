@@ -7,6 +7,7 @@ import {
   discoverAocRomfs,
   fat32ReleaseWarning,
   normalizeTitleId,
+  nswSourceRoots,
   nswReleaseFileName,
   parseNswReleaseFileName,
   releaseRootOfProject,
@@ -91,12 +92,10 @@ async function main() {
       }
     }
   }
-  const romfsRoot = path.resolve(option(args, 'romfs-root') ?? (projectRoot
-    ? path.join(projectRoot, '40_build', 'layeredfs', titleId, 'romfs')
-    : requiredOption(args, 'romfs-root')));
-  const exefsRoot = option(args, 'exefs-root') ?? (projectRoot
-    ? path.join(projectRoot, '40_build', 'layeredfs', titleId, 'exefs')
-    : null);
+  // --source-dir: same explicit build-id source folder as create-nsw-release (inside <project>/40_build)
+  const sources = projectRoot ? nswSourceRoots(projectRoot, titleId, option(args, 'source-dir')) : null;
+  const romfsRoot = path.resolve(option(args, 'romfs-root') ?? (sources ? sources.romfsRoot : requiredOption(args, 'romfs-root')));
+  const exefsRoot = option(args, 'exefs-root') ?? (sources ? sources.exefsRoot : null);
   // DLC overlays (40_build/layeredfs/<DLC TID>/romfs) are part of the release when staged; --no-aoc ignores them.
   const aocRomfs = projectRoot && !flag(args, 'no-aoc') ? await discoverAocRomfs(projectRoot, titleId) : [];
   const receipt = await validateNswRelease({ titleId, zipPath, romfsRoot, exefsRoot, aocRomfs, gameName, patchVersion, parts });

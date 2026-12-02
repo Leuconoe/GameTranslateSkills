@@ -12,6 +12,7 @@ import {
   fat32ReleaseWarning,
   normalizeTitleId,
   nswReleaseFileName,
+  nswSourceRoots,
   parseByteSize,
   parseNswReleaseFileName,
   resolveNswReleaseNaming,
@@ -52,8 +53,7 @@ async function main() {
   const titleId = normalizeTitleId(option(args, 'title-id') ?? projectId);
   if (projectId !== titleId) throw new Error(`Project folder Title ID ${projectId} does not match requested ${titleId}`);
 
-  const canonicalRomfs = path.join(projectRoot, '40_build', 'layeredfs', titleId, 'romfs');
-  const canonicalExefs = path.join(projectRoot, '40_build', 'layeredfs', titleId, 'exefs');
+  const { romfsRoot: canonicalRomfs, exefsRoot: canonicalExefs } = nswSourceRoots(projectRoot, titleId, option(args, 'source-dir'));
   const romfsRoot = path.resolve(option(args, 'romfs-root') ?? canonicalRomfs);
   const exefsRoot = path.resolve(option(args, 'exefs-root') ?? canonicalExefs);
   if (!samePath(romfsRoot, canonicalRomfs)) {
@@ -152,10 +152,10 @@ async function main() {
       project_root: `_work/${titleId}`,
       archive_path: `${RELEASE_DIR}/${fileName}`,
       archive_root: `atmosphere/contents/${titleId}/romfs/`,
-      source_romfs: `40_build/layeredfs/${titleId}/romfs`,
+      source_romfs: path.relative(projectRoot, romfsRoot).split(path.sep).join('/'),
       ...(receipt.entries.some((entry) => entry.path.startsWith(`atmosphere/contents/${titleId}/exefs/`)) ? {
         exefs_root: `atmosphere/contents/${titleId}/exefs/`,
-        source_exefs: `40_build/layeredfs/${titleId}/exefs`,
+        source_exefs: path.relative(projectRoot, exefsRoot).split(path.sep).join('/'),
       } : {}),
       ...(aocRomfs.length ? {
         aoc_romfs: aocRomfs.map((aoc) => ({

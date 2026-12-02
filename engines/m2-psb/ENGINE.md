@@ -84,6 +84,7 @@ SHA-256을 기록하며, 모듈 이름이 겹치면 이름을 바꿔 둔다(예:
 | `m2_adapter.py` | `scripts/bulk/bulk_tool.py` 어댑터: scn 대사·제목·선택지, scenelist, config `text.psb.m`, Squirrel nut(`NUT_ALLOW.txt` 허용 목록만), `*speaker`/`*disp`. 행별 개행 형태 보존, count 필드 갱신 |
 | `krkr_adapter.py` | KiriKiri Z(xp3·M2 `.m` 래핑 없는 loose RomFS) 어댑터: `scn/*.scn` emote PSB(키·행 = `m2_adapter.values`, `*speaker`/`*disp`; `texts[j][0]` 객체 id는 stand/face/voice 명령이 쓰므로 유지하고 표시명 `texts[j][1][0][0]`만 씀), `locale/tipsindex.ini`(마지막 TAB 필드)·`locale/tipsdetail.ks`(본문 줄) UTF-16LE CRLF, BOM 유무 유지. 컴파일된 TJS2 바이트코드(`TJS2100`) UI 문자열은 미지원. 첫 사용: 2026-12 |
 | `tjs2_strings.py` | KiriKiri 컴파일 TJS2 바이트코드(`TJS2100`) 문자열 상수 `export`/`inject`/`roundtrip`/`selftest`. DATA 청크만 재작성하고 OBJS는 바이트 동일(상수는 인덱스 참조). 풀은 식별자·키와 공유하므로 표시 리터럴만 번역한다. 확인창 메시지는 `yesnoMap` 키로 이미지 파트를 고르므로 호출 측 문자열·키는 두고 `ConfirmDialogMessages` 값만 옮긴다. 첫 사용: 2026-12 (213/213 무수정 왕복) |
+| `tlg.py` | KiriKiri TLG5 코덱 `decode`/`encode [--like 원본.tlg]`/`roundtrip`/`pbd`/`selftest`. 픽셀 동일 왕복, 4096 링 전체를 찾는 greedy LZSS(길이 3–273, 줄지 않는 레코드는 raw 저장)로 run-only 임시 인코더보다 훨씬 작게 쓴다. `--like`는 색 수·블록 높이·TLG0.0 `sds` 래퍼(태그 청크)를 원본에서 가져온다. `pbd`는 uipsd `*.pbd`(TJS/ns0)의 파트별 storage 상자(cx·cy·cw·ch)를 TSV로 내 `*__pack.tlg` 시트 안 라벨 위치를 찾는다. TLG6은 미지원(거부). 첫 사용: 2026-12 |
 | `m2font.py` | PSB v4 A8 아틀라스 한글 페이지 추가 + raw TTF(`scripts/fonts/ttf_append.py`) `build`/`verify`/`check` |
 | `m2img.py` | 텍스처 코덱(RGBA8=BGRA/A8L8/L8/A8) `export`/`compose`/`import`(같은 크기 제자리 교체) |
 

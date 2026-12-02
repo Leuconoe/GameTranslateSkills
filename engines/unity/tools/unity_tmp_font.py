@@ -12,6 +12,9 @@ TMP 3.x FontAsset 1.1.0 m_GlyphTable + m_CharacterTable; Alpha8 atlas, plain or 
         repoint one PPtr of a typetree-stripped MonoBehaviour (raw; the old PPtr must occur exactly once), e.g.
         TMP_Settings m_defaultFontAsset -> the dynamic Korean fallback asset when a game script rewrites the
         default asset's fallback table at runtime (Hangul then shows as the missing-glyph box)
+  python -I unity_tmp_font.py refs -p P --asset REL:PID [--files F1,F2]
+        every MonoBehaviour whose raw bytes hold a PPtr to the asset (no typetree needed: TMP texts, TMP_Settings,
+        fallback tables) -> 50_test/artifacts/tmpfont_<tag>/TMP_FONT_REFS.tsv; default scans every romfs Data file
   python -I unity_tmp_font.py selftest
 Method: every character used by the current Korean text (unity_font.used_text) that the asset and its same-file
 fallbacks lack is rendered from the --ko sources (first source with an outline wins) and appended as a new TMP_Glyph.
@@ -932,8 +935,52 @@ def pptr(c):
     return ok
 
 
+def ref_fid(own, externals, target):
+    """file id that points at serialized file `target` from file `own` (0 = same file), None when not linked"""
+    if own.lower() == target.lower():
+        return 0
+    names = [Path(x.replace('\\', '/')).name.lower() for x in externals]
+    return names.index(target.lower()) + 1 if target.lower() in names else None
+
+
+def refs(c):
+    """MonoBehaviours holding a PPtr (int32 file id, int64 path id) to --asset, found by a raw byte scan, so it works
+    on typetree-stripped builds. A 12-byte match can in principle be a coincidence: confirm a hit before editing it."""
+    rel, pid = parse_asset(c.a.asset)
+    tgt = objs(UnityPy.load(str(c.src(rel))))[pid].assets_file.name
+    if c.a.files:
+        files = c.a.files.split(',')
+    else:
+        from unity_font import unity_files
+        files = unity_files(c.rom)
+    rows, skipped = [], 0
+    for f in files:
+        try:
+            env = UnityPy.load(str(c.src(f)))
+            obs = list(env.objects)
+        except Exception as e:  # not a Unity file / unreadable: listed, not fatal
+            print(f'skip {f}: {type(e).__name__}')
+            skipped += 1
+            continue
+        for o in obs:
+            if o.type.name != 'MonoBehaviour':
+                continue
+            sf = o.assets_file
+            fid = ref_fid(sf.name, [x.path for x in sf.externals], tgt)
+            if fid is not None and (n := o.get_raw_data().count(struct.pack('<iq', fid, pid))):
+                rows.append('\t'.join(map(str, (f, sf.name, o.path_id, f'{fid}:{pid}', n))))
+    c.art.mkdir(parents=True, exist_ok=True)
+    out = c.art / 'TMP_FONT_REFS.tsv'
+    out.write_text('file\tserialized_file\tpath_id\tpptr\thits\n' + ''.join(r + '\n' for r in rows), encoding='utf-8')
+    print(f'tmp refs {rel}:{pid} ({tgt}) files={len(files)} skipped={skipped} referencing_objects={len(rows)} -> {out}')
+    return True
+
+
 def selftest():
     import numpy as np
+    assert ref_fid('CAB-a', [], 'cab-A') == 0
+    assert ref_fid('level0', ['globalgamemanagers.assets', 'archive:/CAB-x/CAB-x'], 'CAB-x') == 2
+    assert ref_fid('level0', ['resources.assets'], 'sharedassets0.assets') is None
     assert parse_ref('3:48') == (3, 48)
     r = b'head' + struct.pack('<iq', 3, 48) + b'tail' + struct.pack('<iq', 0, 48)
     assert swap_pptr(r, (3, 48), (3, 47)) == b'head' + struct.pack('<iq', 3, 47) + b'tail' + struct.pack('<iq', 0, 48)
@@ -1008,11 +1055,12 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'pptr', 'selftest'])
+    ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'pptr', 'refs', 'selftest'])
     ap.add_argument('--set', action='append', default=[], help='settings: FIELD=INT on the --asset MonoBehaviour')
     ap.add_argument('--from', dest='frm', help='pptr: current FILE_ID:PATH_ID (must occur once in the raw object)')
     ap.add_argument('--to', help='pptr: new FILE_ID:PATH_ID')
     ap.add_argument('-p')
+    ap.add_argument('--files', help='refs: only these romfs-relative files (comma list)')
     ap.add_argument('--asset', help='REL:PATH_ID[@SERIALIZED_FILE] of the TMP font asset (MonoBehaviour); @NAME scopes ids in bundles whose files reuse path ids')
     ap.add_argument('--ko', action='append', default=[], help='ROLE=PATH[=SHA256] glyph source, in priority order')
     ap.add_argument('--ratio', type=float, default=0.95, help='Hangul bbox height / reference kanji height')
@@ -1029,7 +1077,7 @@ def main():
     if a.cmd == 'selftest':
         return selftest()
     c = Ctx(a)
-    r = {'build': build, 'verify': verify, 'noop': noop, 'settings': settings, 'pptr': pptr}[a.cmd](c)
+    r = {'build': build, 'verify': verify, 'noop': noop, 'settings': settings, 'pptr': pptr, 'refs': refs}[a.cmd](c)
     return 0 if r in (None, True) else 1
 
 

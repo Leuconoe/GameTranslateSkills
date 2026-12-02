@@ -8,6 +8,12 @@ TMP 3.x FontAsset 1.1.0 m_GlyphTable + m_CharacterTable; Alpha8 atlas, plain or 
   python -I unity_tmp_font.py noop -p P --asset REL:PID    load + save unchanged -> every object raw-exact
   python -I unity_tmp_font.py settings -p P --asset REL:PID --set FIELD=INT [--base DIR] [--out DIR]
         int fields of one MonoBehaviour, e.g. TMP_Settings m_UseModernHangulLineBreakingRules=1 (wrap Korean at spaces)
+  python -I unity_tmp_font.py settings -p P --asset REL:PID --raw-int OFF=INT [--raw-prev FID:PID] [--base/--out]
+        same for a typetree-stripped object (Unity 6 il2cpp without typetree): int32 at byte OFF (<0 = from the end);
+        --raw-prev proves the offset (the PPtr right before it), e.g. TMP_Settings Hangul rule = --raw-int -4=1
+        --raw-prev 0:<m_followingCharacters TextAsset id>
+  build --stale-material-height accepts a material _TextureHeight that lags the atlas (overwritten with the new
+        height; recorded in build_meta). A null m_Material resolves to the one same-file material sampling the atlas.
   python -I unity_tmp_font.py pptr -p P --asset REL:PID --from FID:PID --to FID:PID [--base DIR] [--out DIR]
         repoint one PPtr of a typetree-stripped MonoBehaviour (raw; the old PPtr must occur exactly once), e.g.
         TMP_Settings m_defaultFontAsset -> the dynamic Korean fallback asset when a game script rewrites the
@@ -259,7 +265,19 @@ def asset_parts(ob, fa_pid):
     else:
         sys.exit('unsupported TMP font asset format (neither m_glyphInfoList nor m_GlyphTable)')
     assert tex['m_FileID'] == 0 and mat['m_FileID'] == 0, 'atlas/material in another file'
+    if not mat['m_PathID']:  # static asset saved with a null material: the one material sampling the atlas is it
+        return fa, tex['m_PathID'], atlas_material(ob, tex['m_PathID'])
     return fa, tex['m_PathID'], mat['m_PathID']
+
+
+def atlas_material(ob, tex_pid):
+    """path id of the single same-file Material whose texture slots reference the atlas (null m_Material)"""
+    hits = [pid for pid, o in ob.items() if o.type.name == 'Material' and any(
+        v['m_Texture'] == {'m_FileID': 0, 'm_PathID': tex_pid}
+        for _, v in o.read_typetree()['m_SavedProperties']['m_TexEnvs'])]
+    assert len(hits) == 1, f'null m_Material and {len(hits)} materials sample atlas {tex_pid}'
+    print(f'null m_Material: using material {hits[0]} (samples atlas {tex_pid})', file=sys.stderr)
+    return hits[0]
 
 
 def tex_raw(o):
@@ -433,7 +451,12 @@ def build(c):
     W, H = tt['m_Width'], tt['m_Height']
     ps, pad = face_of(fa)[:2]
     aw, ah = (fa['m_AtlasWidth'], fa['m_AtlasHeight']) if new else (fa['m_fontInfo']['AtlasWidth'], fa['m_fontInfo']['AtlasHeight'])
-    assert (aw, ah) == (W, H) and floats_get(mat, '_TextureHeight') == H
+    mh = floats_get(mat, '_TextureHeight')
+    assert (aw, ah) == (W, H), ('asset atlas size != texture', (aw, ah), (W, H))
+    # --stale-material-height: the material's _TextureHeight lags the atlas (static asset re-baked without updating it);
+    # the build writes the grown height anyway, so accept and record the old value instead of failing
+    assert mh == H or a.stale_material_height, \
+        f'material _TextureHeight {mh} != atlas height {H} (pass --stale-material-height to accept and overwrite it)'
     gs = floats_get(mat, '_GradientScale')
     import numpy as np
     old = np.frombuffer(raw, np.uint8).reshape(H, W) if new else from_raw(raw, W, H)  # rows in rect-y order
@@ -493,6 +516,7 @@ def build(c):
     c.work.mkdir(parents=True, exist_ok=True)
     meta = {'asset': a.asset, 'name': fa['m_Name'], 'src_file': str(srcp), 'src_sha256': sha(srcp.read_bytes()),
             'out_file': str(c.out / 'romfs' / rel), 'out_sha256': sha(data), 'texture': tex_pid, 'material': mat_pid,
+            **({'stale_material_height': mh} if mh != H else {}),
             'atlas_w': W, 'atlas_h_old': H, 'atlas_h_new': H2, 'padding': pad, 'gradient_scale': gs,
             'point_size': ps, 'ratio': a.ratio, 'ref': a.ref, 'ss': SS, 'links': a.link, 'pack_y0': tail + 1,
             'extra_file': str(Path(a.extra).resolve()) if a.extra else None,
@@ -858,6 +882,8 @@ def settings(c):
     """Set top-level int/bool fields of one MonoBehaviour (e.g. TMP_Settings m_UseModernHangulLineBreakingRules=1 so
     Korean wraps at spaces instead of between any two syllables). Independent reload: every other object raw-exact,
     the target differs only in the named fields."""
+    if c.a.raw_int:
+        return settings_raw(c)
     rel, pid = parse_asset(c.a.asset)
     sets = parse_sets(c.a.set)
     assert sets, '--set FIELD=INT required'
@@ -885,6 +911,47 @@ def settings(c):
     ok = not bad and diff == sorted(k for k in sets if before[k] != sets[k]) and all(a1[k] == v for k, v in sets.items())
     print(f'tmp settings {rel}:{pid} {before} -> {sets} other_raw_changed={len(bad)} target_field_diff={diff} '
           f'out={out} {"PASS" if ok else "FAIL"}')
+    return ok
+
+
+def raw_set_ints(raw, specs, prev=None):
+    """typetree-less int32 edit: specs ['OFF=INT', ...] (OFF < 0 counts from the end of the object) -> (new bytes,
+    {off: (old, new)}). prev (FILE_ID, PATH_ID): the 12 bytes right before each offset must be that PPtr, the proof
+    that the offset is the field after a known reference (e.g. TMP_Settings m_UseModernHangulLineBreakingRules is the
+    int32 bool right after the m_followingCharacters TextAsset PPtr, at -4 in Unity 6 / TMP 3.2 builds)."""
+    out, done = bytearray(raw), {}
+    for s in specs:
+        k, v = s.split('=', 1)
+        off = int(k) + (len(raw) if int(k) < 0 else 0)
+        if not 0 <= off <= len(raw) - 4 or off % 4:
+            raise SystemExit(f'--raw-int {s}: offset {off} outside the {len(raw)}-byte object or not 4-aligned')
+        if prev is not None and (off < 12 or raw[off - 12:off] != struct.pack('<iq', *prev)):
+            raise SystemExit(f'--raw-int {s}: the 12 bytes before offset {off} are not PPtr {prev}')
+        done[off] = (struct.unpack_from('<i', raw, off)[0], int(v))
+        struct.pack_into('<i', out, off, int(v))
+    return bytes(out), done
+
+
+def settings_raw(c):
+    """settings for a typetree-stripped MonoBehaviour (no DummyDll/metadata typetree, e.g. Unity 6 il2cpp builds):
+    --raw-int OFF=INT [--raw-prev FID:PID]. Independent reload: every other object raw-exact, the target differs only
+    inside the named 4-byte windows."""
+    rel, pid = parse_asset(c.a.asset)
+    srcp = c.src(rel)
+    env = UnityPy.load(str(srcp))
+    ob = objs(env)
+    raw0 = ob[pid].get_raw_data()
+    raw1, done = raw_set_ints(raw0, c.a.raw_int, parse_ref(c.a.raw_prev) if c.a.raw_prev else None)
+    ob[pid].set_raw_data(raw1)
+    out = c.out / 'romfs' / rel
+    w_atomic(out, env.file.save())
+    r0, r1 = raw_map(UnityPy.load(str(srcp))), raw_map(UnityPy.load(str(out)))
+    bad = [k for k in r0 if k != pid and r0[k] != r1.get(k)] + (['object set'] if set(r0) != set(r1) else [])
+    win = {o + i for o in done for i in range(4)}
+    d = [i for i in range(len(raw0)) if len(r1[pid]) != len(raw0) or r1[pid][i] != raw0[i]]
+    ok = not bad and r1[pid] == raw1 and set(d) <= win
+    print(f'tmp settings raw {rel}:{pid} {done} other_raw_changed={len(bad)} changed_bytes={d} out={out} '
+          f'{"PASS" if ok else "FAIL"}')
     return ok
 
 
@@ -1023,6 +1090,32 @@ def selftest():
     mat = {'m_SavedProperties': {'m_Floats': [('_A', 1.0), ('_TextureHeight', 2048.0)]}}
     floats_set(mat, '_TextureHeight', 4096.0)
     assert floats_get(mat, '_TextureHeight') == 4096.0 and floats_get(mat, '_A') == 1.0
+    # typetree-less int edit: last int32 after a known PPtr; guard rejects a wrong offset / wrong preceding PPtr
+    rw = b'\x01' * 8 + struct.pack('<iq', 0, 2296) + struct.pack('<i', 0)
+    nw, dn = raw_set_ints(rw, ['-4=1'], (0, 2296))
+    assert nw == rw[:-4] + struct.pack('<i', 1) and dn == {20: (0, 1)}
+    for bad_spec, prev in ((['-8=1'], (0, 2296)), (['-4=1'], (0, 9)), (['2=1'], None), (['24=1'], None)):
+        try:
+            raw_set_ints(rw, bad_spec, prev)
+            raise AssertionError(f'should refuse {bad_spec} {prev}')
+        except SystemExit:
+            pass
+
+    class _O:  # null m_Material: the one material whose texture slot holds the atlas is used
+        def __init__(self, kind, tree):
+            self.type, self.tree = type('T', (), {'name': kind}), tree
+
+        def read_typetree(self):
+            return self.tree
+    env_ = lambda t: {'m_SavedProperties': {'m_TexEnvs': [('_MainTex', {'m_Texture': {'m_FileID': 0, 'm_PathID': t}})]}}
+    obs = {5: _O('Material', env_(7)), 6: _O('Material', env_(8)), 7: _O('Texture2D', {})}
+    assert atlas_material(obs, 7) == 5
+    obs[9] = _O('Material', env_(7))
+    try:
+        atlas_material(obs, 7)
+        raise AssertionError('two materials on one atlas must fail closed')
+    except AssertionError as e:
+        assert 'materials sample atlas' in str(e)
     # Switch: rule matches observed blobs (2048/4096 rows Alpha8 -> 4; ASTC12 128 rows -> 1; 64 rows -> 0)
     assert gobs_log2(2048) == gobs_log2(4096) == 4 and gobs_log2(128, 12) == 1 and gobs_log2(64, 12) == 0
     rng = np.random.default_rng(1)
@@ -1057,6 +1150,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('cmd', choices=['build', 'verify', 'noop', 'settings', 'pptr', 'refs', 'selftest'])
     ap.add_argument('--set', action='append', default=[], help='settings: FIELD=INT on the --asset MonoBehaviour')
+    ap.add_argument('--raw-int', action='append', default=[],
+                    help='settings on a typetree-stripped object: OFF=INT int32 at byte OFF (negative = from the end)')
+    ap.add_argument('--raw-prev', help='settings --raw-int guard: FILE_ID:PATH_ID PPtr that must precede each offset')
     ap.add_argument('--from', dest='frm', help='pptr: current FILE_ID:PATH_ID (must occur once in the raw object)')
     ap.add_argument('--to', help='pptr: new FILE_ID:PATH_ID')
     ap.add_argument('-p')
@@ -1069,6 +1165,8 @@ def main():
     ap.add_argument('--only', help='UTF-8 charset file: restrict the used characters to these (a small fixed-text asset)')
     ap.add_argument('--ref', default=REF_KANJI, help='reference kanji present in the asset (scale anchor)')
     ap.add_argument('--packer', help="bundle packer for the output, e.g. 'original' (keep the source LZ4); default none")
+    ap.add_argument('--stale-material-height', action='store_true',
+                    help='build: accept a material _TextureHeight that differs from the atlas height (it is overwritten)')
     ap.add_argument('--tag', default='r1')
     ap.add_argument('--base')
     ap.add_argument('--out')

@@ -7,6 +7,13 @@
   export    [--speaker]          exports/source/bulk_source.txt: n<TAB>source (n = 1-based manifest row); first row of
                                  each unique (name-row?, source); non-translatable rows (digits/symbols/IDs/Korean) skipped
   next                           resume point: first export line whose n is in no out/*.tsv part yet (generated too)
+                                 (single worker only; parallel workers use gaps with their own range)
+  gaps      [--from L|n:N] [--to L]  untranslated spans `export a-b  n x-y  (k rows)` + total. Units: `export` = line
+                                 number of bulk_source.txt, `n` = manifest row. Done = n in any out/*.tsv part or held
+  slice     [--from L|n:N] [--count 400] [--todo]  source lines `n<TAB>speaker<TAB>text` from export line L (or the
+                                 first export line with n >= N); --todo skips rows already in parts (printed as
+                                 `= ko` context, not counted) and held rows. Last line `@next <export line>`.
+                                 Replaces per-title todo_slice.py copies
   dupfill   [--tm MANIFEST ...]  out/PZ_dupfill.tsv (same-speaker donor preferred; cross-speaker fills listed in
                                  dupfill_xspk.tsv for review) + out/PZ_tm.tsv (exact source from sibling-title manifests).
                                  Exact-source reuse (export dedup, dupfill, TM) stays inside one row class = notes kind
@@ -25,6 +32,8 @@
                                  manifests stay valid for check-all/review-apply.
                                  --charset ksx1001 (or adapter CHARSET = 'ksx1001'): Hangul must be one of the 2,350
                                  KS X 1001 syllables or its 51 modern compatibility jamo (legacy-encoding font remaps)
+                                 --ko-punct (opt-in, also check-all/review-apply): no `·` in Korean (`・` `。` are JP
+                                 residue already) and paren width follows the source (source （） -> Korean （）)
   suspect   [--mark]             list rows that look like binary bytes decoded as text (`鰊0` `デ[` `點`, C1/PUA);
                                  --mark adds notes `extract_only;suspect` (backup copy + merge_log SUSPECT first).
                                  Heuristic, conservative: review the list before --mark; unflag reverses a row
@@ -42,7 +51,9 @@
                                  translation_manifest_merged.tsv (atomic + merge_log). Supplement row n value: part
                                  supplement/out/*.tsv `n<TAB>ko` first, else exact-source TM (--tm, e.g. the canonical
                                  manifest, + the parts). No value / `<KEEP>` / value == source: row untouched. Filled
-                                 rows pass check; refuses on any error or id collision
+                                 rows pass check; refuses on any error or id collision. TM never fills a row whose
+                                 source is one character or a keyboard/kana-grid row (name-entry keyboards: `あ い う`,
+                                 `かきくけこ`, `QWERTY`); give those a part line
   check-all [--width N]          the check rules over the canonical manifest (every translated row with a target_ko)
   review-apply <edits.tsv> [--width N]  review edits `id<TAB>ko<TAB>category` (optional `id` header; ko `<KEEP>` reverts a row to source) -> ONE atomic
                                  manifest write + merge_log `REVIEW ... edits=<hash>`; refuses on unknown/duplicate/
@@ -105,6 +116,7 @@ JOSA_ALT = re.compile(r'(?<=을)\(를\)|(?<=를)\(을\)|(?<=이)\(가\)|(?<=가)
 VERBATIM = re.compile(r'\{[^{}]*\}|#[^\s\\<>#、。，！？!?,.「」『』（）()]+')  # {名前キー} / #hashtag spans copied from the source
 WS = ' 　 '  # edge whitespace kept per line under --ws-strict
 WS_STRICT = False
+KO_PUNCT = False  # --ko-punct: no `·` in Korean; paren width (（） vs ()) follows the source
 CHARSET = None  # 'ksx1001': legacy-encoding font remaps render only KS X 1001 Hangul
 JAMO = re.compile('[ᄀ-ᇿ㄰-㆏ꥠ-꥿ힰ-퟿ﾠ-ￜ]')
 _KS = None
@@ -328,6 +340,14 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
         bad = sorted({c for c in ko0 if ('가' <= c <= '힣' or JAMO.match(c)) and c not in ksx1001()})
         if bad:
             errs.append(f'outside KS X 1001 {bad[:5]}')
+    if KO_PUNCT:
+        kt = tok.sub('', JOSA_ALT.sub('', ko0))
+        if '·' in kt:
+            errs.append('ko punct · (use a comma, space or period)')
+        form = lambda s: {'full' if c in '（）' else 'half' for c in s if c in '()（）'}  # noqa: E731
+        extra = form(kt) - form(tok.sub('', unruby(ja0)))
+        if extra and form(tok.sub('', unruby(ja0))):
+            errs.append(f'paren width {"/".join(sorted(extra))} not in source (keep the source （） or ())')
     return errs
 
 
@@ -390,6 +410,60 @@ def cmd_next(p, rows, a):
     left = [i for i, n in enumerate(ns) if n not in done]
     print(f'next line {left[0] + 1} n {ns[left[0]]}; remaining {len(left)}/{len(ns)}' if left
           else f'all {len(ns)} export rows done -> dupfill, check, merge')
+
+
+def exported(p):
+    """bulk_source.txt -> [(export line, n, fields)]; export line = 1-based line number in the file."""
+    return [(i, int(l.split('\t', 1)[0]), l.split('\t'))
+            for i, l in enumerate(p.src.read_text(encoding='utf-8-sig').split('\n'), 1) if l[:1].isdigit()]
+
+
+def start_line(ex, spec):
+    """--from: an export line number, or `n:N` = the first export line whose n >= N."""
+    if not spec:
+        return 1
+    if spec.startswith('n:'):
+        return next((i for i, n, _ in ex if n >= int(spec[2:])), len(ex) + 1)
+    return int(spec)
+
+
+def cmd_gaps(p, rows, a):
+    """untranslated export spans (n in no out/*.tsv part, not held): `export a-b  n x-y  (k rows)` + total."""
+    done = {int(g[0]) for _, g in read_parts(p) if g and g[0].isdigit()} | held(p, rows)
+    ex, spans = exported(p), []
+    lo, hi = start_line(ex, a.frm), a.to or float('inf')
+    for i, n, _ in ex:
+        if lo <= i <= hi and n not in done:
+            if spans and spans[-1][1] == i - 1:
+                spans[-1][1], spans[-1][3], spans[-1][4] = i, n, spans[-1][4] + 1
+            else:
+                spans.append([i, i, n, n, 1])
+    for s in spans:
+        print(f'export {s[0]}-{s[1]}  n {s[2]}-{s[3]}  ({s[4]} rows)')
+    print(f'gaps {len(spans)} spans, {sum(s[4] for s in spans)} rows untranslated / {len(ex)} export lines')
+
+
+def cmd_slice(p, rows, a):
+    """source lines n<TAB>speaker<TAB>text from --from; --todo: rows already in parts print as `= ko` (context, not
+    counted), held rows are skipped. Last line `@next <export line>`."""
+    ex = exported(p)
+    parts = {int(g[0]): (g + [''])[1] for _, g in read_parts(p) if g and g[0].isdigit()} if a.todo else {}
+    skip = held(p, rows) if a.todo else set()
+    lo, c, nxt = start_line(ex, a.frm), 0, (ex[-1][0] + 1 if ex else 1)
+    for i, n, g in ex:
+        if i < lo:
+            continue
+        if c >= a.count:
+            nxt = i
+            break
+        if n in parts or n in skip:
+            if n in parts:
+                print('=', parts[n][:40])
+            continue
+        sp, text = (g[1], g[2]) if len(g) >= 3 else (spk(rows[n - 1]) if n <= len(rows) else '', (g + [''])[1])
+        print(f'{n}\t{sp}\t{text}')
+        c += 1
+    print('@next', nxt)
 
 
 def load_tm(paths, by_class=False):
@@ -653,6 +727,21 @@ def lead(ja, ko):
     return out[0] + ''.join(s + t for s, t in zip(seps, out[1:]))
 
 
+_KANA = 'あいうえお かきくけこ さしすせそ たちつてと なにぬねの はひふへほ まみむめも やゆよ らりるれろ わをん ' \
+        'がぎぐげご ざじずぜぞ だぢづでど ばびぶべぼ ぱぴぷぺぽ ぁぃぅぇぉ っゃゅょゎ'
+GRID_ROWS = _KANA.split() + ''.join(chr(ord(c) + 0x60) if c != ' ' else c for c in _KANA).split() + \
+    [s for x in ('ABCDEFGHIJKLMNOPQRSTUVWXYZ', '0123456789', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM') for s in (x, x.lower())]
+
+
+def tm_unsafe(s):
+    """exact-source TM must not fill: a single character, or a keyboard/kana-grid row (name-entry keyboards):
+    >= 3 one-character cells split by spaces/breaks, or >= 3 consecutive characters of one kana/alphabet/keyboard row."""
+    cells = unicodedata.normalize('NFKC', TOKEN.sub(' ', BR.sub(' ', s))).split()
+    t = ''.join(cells)
+    return len(t) <= 1 or (len(cells) >= 3 and all(len(c) == 1 for c in cells)) or \
+        (len(t) >= 3 and any(t in r for r in GRID_ROWS))
+
+
 def cmd_supp_merge(p, rows, a):
     """canonical manifest + supplement/SUPP_MANIFEST.tsv (parts supplement/out/*.tsv, exact-source TM from --tm and the
     parts) -> translation_manifest_merged.tsv. Rows with no value, `<KEEP>` or value == source stay untouched."""
@@ -675,7 +764,7 @@ def cmd_supp_merge(p, rows, a):
             tm.setdefault(supp[n - 1]['ja'], ko)
     src = collections.Counter()
     for n, r in enumerate(supp, 1):
-        ko = part.get(n) or tm.get(r['ja'])
+        ko = part.get(n) or (None if tm_unsafe(r['ja']) else tm.get(r['ja']))
         if r['status'] != 'new' or not ko or ko in ('<KEEP>', r['ja']):
             src['untouched'] += 1
             continue
@@ -760,12 +849,16 @@ def cmd_resume_md(p, rows, a):
              '## 화자 말투 (상위 화자; 채울 것)', *[f'- {s} ({n}행): ' for s, n in c.most_common(8)], '',
              '## 반드시 지킬 용어 (최대 30개; 채울 것)', '- 원문 → 번역', '',
              '## 원문·파트', f'- 원문: `{p.src}` (n<TAB>원문)', f'- 파트: `{p.out}\\P<첫n>.tsv` (n<TAB>번역, `<KEEP>` = 원문 유지)',
-             f'- 재개 지점: `{me.format("next")}`',
+             f'- 재개 지점: `{me.format("next")}` (작업자 1명일 때만; 병렬이면 `gaps --from <a> --to <b>`)',
+             '- 구간 단위: 숫자 구간은 항상 `export 줄 a-b`(bulk_source.txt 줄 번호) 또는 `n a-b`(manifest 행)로 쓴다. '
+             '모르면 `gaps`로 확인',
+             f'- 원문 읽기: `{me.format("slice")} --from <export 줄|n:N> --count 400 --todo` / 미번역 구간: '
+             f'`{me.format("gaps")}`',
              '- 보류: `30_translation/text/HELD_FOR_USER.tsv` (id<TAB>text) 끝에 덧붙임. 0행이면 만들지 않음.', '',
              '## 마지막 1회', f'1. `{me.format("dupfill")}`  (자매 타이틀 TM: `--tm <manifest>`)',
              f'2. `{me.format("check")} --adapter <A> --width <전각 N자=2N> [--ws-strict]` → 실패 행만 수정',
              f'3. `{me.format("merge")}`', f'4. `{me.format("verify")} --adapter <A> --out <새 폴더>`', '',
-             '## State', '- 실행 | 행 수 / 토큰 | 다음 지점']
+             '## State', '- 실행 | 행 수 / 토큰 | 다음 지점 (export 줄 N)']
     assert len(lines) <= 40
     w_atomic(p.resume, '\n'.join(lines) + '\n')
     print(f'resume-md {len(lines)} lines -> {p.resume}')
@@ -1487,6 +1580,57 @@ def selftest():
         assert [f.read_bytes() for f in p.man.parent.glob('*.pre-suspect-*.tsv')] == [before]
         assert 'SUSPECT\t2 rows' in p.log.read_text(encoding='utf-8')
         assert said(cmd_suspect, p, None, argparse.Namespace(mark=True)).strip() == 'suspect 0 rows'
+    # gaps / slice: export-line and n units, held rows count as done, bracketed project path
+    with tempfile.TemporaryDirectory(suffix=' [0100X][JP]') as d:
+        p = Prj(d)
+        src = ['あ', 'い', 'う', 'え', 'お', 'か', 'き']
+        rows = [dict(zip(hdr, (f'T{i}', 'f', str(i), ja, '', '', 'new', 'dlg;spk=A'))) for i, ja in enumerate(src, 1)]
+        rows.insert(1, dict(rows[0], id='T0'))  # duplicate source: not exported, so export line != n from here on
+        save(p, hdr, rows, False)
+        w_atomic(p.hfu, 'id\ttext\nT7\tき\n')
+        cmd_export(p, rows, argparse.Namespace(speaker=False))
+        w_atomic(p.out / 'P1.tsv', '1\t아\n5\t에\n')
+        g = argparse.Namespace(frm=None, to=None)
+        assert said(cmd_gaps, p, rows, g).split('\n') == [
+            'export 2-3  n 3-4  (2 rows)', 'export 5-6  n 6-7  (2 rows)', 'gaps 2 spans, 4 rows untranslated / 6 export lines', '']
+        g.frm, g.to = '3', 5
+        assert said(cmd_gaps, p, rows, g).split('\n')[:2] == ['export 3-3  n 4-4  (1 rows)', 'export 5-5  n 6-6  (1 rows)']
+        s = argparse.Namespace(frm='n:3', count=2, todo=True)
+        assert said(cmd_slice, p, rows, s) == '3\tA\tい\n4\tA\tう\n@next 4\n'
+        s.frm = '1'
+        assert said(cmd_slice, p, rows, s) == '= 아\n3\tA\tい\n4\tA\tう\n@next 4\n'
+        s.frm, s.count = '4', 5
+        w_atomic(p.hfu, 'id\ttext\nT7\tき\nT6\tか\n')  # held after export: skipped by slice --todo and gaps
+        assert said(cmd_slice, p, rows, s) == '= 에\n6\tA\tお\n@next 7\n'
+        assert said(cmd_gaps, p, rows, argparse.Namespace(frm=None, to=None)).startswith(
+            'export 2-3  n 3-4  (2 rows)\nexport 5-5  n 6-6  (1 rows)\ngaps 2 spans, 3 rows')
+        s.todo, s.frm, s.count = False, '1', 2
+        assert said(cmd_slice, p, rows, s) == '1\tA\tあ\n3\tA\tい\n@next 3\n'
+    # --ko-punct: no · in Korean; paren width follows the source (josa alternation parens are not parens)
+    global KO_PUNCT
+    assert check_row('（そうか）', '(그렇구나)') == [] and check_row('A・B', 'A·B') == []  # default: off
+    KO_PUNCT = True
+    assert check_row('（そうか）', '（그렇구나）') == [] and check_row('(そうか)', '(그렇구나)') == []
+    assert any('paren width' in e for e in check_row('（そうか）', '(그렇구나)'))
+    assert any('ko punct' in e for e in check_row('A・B', 'A·B')) and check_row('A・B', 'A, B') == []
+    assert check_row('リボンを入手', '리본을(를) 입수') == [] and check_row('初心（うぶ）なところ', '순진한 구석') == []
+    KO_PUNCT = False
+    # supp-merge: exact-source TM skips single characters and keyboard/kana-grid rows
+    assert all(tm_unsafe(s) for s in ('あ', 'ア', 'あ い う え お', 'か\\nき\\nく', 'かきくけこ', 'ＱＷＥＲＴＹ', 'abc'))
+    assert not any(tm_unsafe(s) for s in ('おかき', 'はい', 'あい', '元気？', 'OK', 'ABC順'))
+    with tempfile.TemporaryDirectory() as d:
+        p = Prj(d)
+        main = [('あ', '아'), ('かきくけこ', '카키쿠케코'), ('おかき', '오카키')]
+        save(p, hdr, [dict(zip(hdr, (f'T{i}', 'f', str(i), ja, '', ko, 'translated', 'ui')))
+                      for i, (ja, ko) in enumerate(main, 1)], False)
+        sp = Prj(d)
+        sp.man = p.supp / 'SUPP_MANIFEST.tsv'
+        save(sp, hdr, [dict(zip(hdr, (f'S{i}', 'f', str(i), ja, '', '', 'new', 'kbd'))) for i, (ja, _) in
+                       enumerate(main, 1)], False)
+        (p.supp / 'out').mkdir()
+        said(cmd_supp_merge, p, None, argparse.Namespace(tm=[str(p.man)], width=0))
+        got = p.man.with_name('translation_manifest_merged.tsv').read_text(encoding='utf-8').split('\n')[4:7]
+        assert [g.split('\t')[5] for g in got] == ['', '', '오카키'], got
     print('selftest ok')
 
 
@@ -1513,6 +1657,11 @@ def main():
     ap.add_argument('--ws-strict', action='store_true', help='check: per-line leading/trailing whitespace = source')
     ap.add_argument('--charset', choices=['ksx1001'], help='check: Hangul limited to KS X 1001 (font remap engines)')
     ap.add_argument('--mark', action='store_true', help='suspect: add notes extract_only;suspect')
+    ap.add_argument('--ko-punct', action='store_true', help='check: no · in Korean; paren width follows the source')
+    ap.add_argument('--from', dest='frm', help='gaps/slice: start export line, or n:N (first export line with n >= N)')
+    ap.add_argument('--to', type=int, help='gaps: last export line')
+    ap.add_argument('--count', type=int, default=400, help='slice: rows to print (--todo: untranslated rows)')
+    ap.add_argument('--todo', action='store_true', help='slice: skip rows already in parts / held')
     ap.add_argument('--long', type=int, default=100)
     ap.add_argument('--short', type=int, default=60)
     ap.add_argument('--speaker', action='store_true')
@@ -1529,8 +1678,8 @@ def main():
         return cmd_extract(p, a)
     if a.cmd == 'supp-extract':
         return cmd_supp_extract(p, a)
-    global TOKEN, WBR, WS_STRICT, CHARSET
-    WS_STRICT, CHARSET = a.ws_strict, a.charset
+    global TOKEN, WBR, WS_STRICT, CHARSET, KO_PUNCT
+    WS_STRICT, CHARSET, KO_PUNCT = a.ws_strict, a.charset, a.ko_punct
     if a.adapter:
         ad = adapter(a.adapter)
         TOKEN = getattr(ad, 'TOKEN', TOKEN)
@@ -1546,7 +1695,8 @@ def main():
     if a.cmd == 'check':
         res, errs, pend, h = cmd_check(p, rows, a)
         return 1 if errs else 0
-    fn = {'export': cmd_export, 'next': cmd_next, 'dupfill': cmd_dupfill, 'merge': cmd_merge,
+    fn = {'export': cmd_export, 'next': cmd_next, 'gaps': cmd_gaps, 'slice': cmd_slice, 'dupfill': cmd_dupfill,
+          'merge': cmd_merge,
           'import-held': cmd_import_held, 'held-release': cmd_held_release, 'resume-md': cmd_resume_md, 'seg-export': cmd_seg_export,
           'seg-build': cmd_seg_build, 'tpl': cmd_tpl, 'supp-merge': cmd_supp_merge, 'check-all': cmd_check_all,
           'review-apply': cmd_review_apply, 'unflag': cmd_unflag, 'suspect': cmd_suspect,

@@ -6,7 +6,7 @@ import test from 'node:test';
 import { cachedSha256 } from '../scripts/lib/hash-cache.mjs';
 import { compare, parseFsTree } from '../scripts/nsw-romfs-verify.mjs';
 import { titleStatus } from '../scripts/project-status.mjs';
-import { moveTitle } from '../scripts/title-move.mjs';
+import { lockHint, lockingProcesses, moveTitle } from '../scripts/title-move.mjs';
 
 const HDR = 'game_name\tbase_title_id\tupdate_title_id\trelease_folder\tproject_path\tengine_or_format\tstatus';
 const TID = '0100AAAA00000000';
@@ -35,6 +35,39 @@ test('title:move renames within the volume, rewrites the row with LF, refuses ba
   assert.match(reg, /\t_complete\/Game \[0100AAAA00000000\]\[JP\]\t_work\/0100AAAA00000000\tunity\tcomplete\n$/);
   fs.mkdirSync(path.join(root, '_working', 'Game [0100AAAA00000000][JP]'));
   assert.throws(() => moveTitle({ root, tid: TID, to: '_working', status: 'started' }), /destination exists/);
+});
+
+test('title:move EPERM hint names cwd/Explorer causes and Restart Manager lockers', () => {
+  const { root } = fixture();
+  const src = path.join(root, '_working', 'Game [0100AAAA00000000][JP]');
+  const err = Object.assign(new Error('x'), { code: 'EPERM' });
+  const hint = lockHint(src, err, [{ pid: 42, app: 'Explorer' }]);
+  assert.match(hint, /Close Explorer windows and terminals/);
+  assert.match(hint, /do not cd into a title before moving it/);
+  assert.match(hint, /pid 42 Explorer/);
+  assert.match(hint, /Directory handles .* cannot be listed/);
+  assert.doesNotMatch(hint, /THIS process cwd/);
+  assert.match(lockHint(src, err, null), /Restart Manager unavailable/);
+  const cwd = process.cwd();
+  try {
+    process.chdir(src);
+    assert.match(lockHint(src, err, []), /THIS process cwd is inside the title/);
+  } finally {
+    process.chdir(cwd);
+  }
+});
+
+test('Restart Manager lists this process for a file it holds open (Windows)', { skip: process.platform !== 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-rm-[x] '));
+  const f = path.join(dir, '잠금.txt');
+  fs.writeFileSync(f, 'x');
+  const fd = fs.openSync(f, 'r');
+  try {
+    const who = lockingProcesses([f]);
+    assert.ok(who?.some((l) => l.pid === process.pid), JSON.stringify(who));
+  } finally {
+    fs.closeSync(fd);
+  }
 });
 
 test('project:status reports translated rows, resume point, build, Eden verdict and zip hash8', async () => {

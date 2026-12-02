@@ -91,6 +91,11 @@ description: "Integrated game-translation QA after text and conditional image re
      root의 유일한 활성 항목이고 이전 항목은 `retired_load`로 옮긴다. 결함 → 해당 branch 수정 → 깨끗한 원본에서
      `integrated_r<N+1>` 빌드 → 같은 경로 재시험(r1→r2…)을 완수까지 반복한다. 정적 QA를 통과해도 화면에서만 드러나는
      결함(잘림·누락 텍스처·이름 바이트 절단)이 있으므로 릴리스 전 Eden 확인을 건너뛰지 않는다.
+   - **패치를 탓하기 전에 항등 mod로 가른다**: 멈춤·파일 누락이 패치 탓인지 모르면 원본 파일 그대로(바이트 동일)를
+     같은 경로에 넣은 항등 mod로 먼저 돌린다. 항등 mod에서도 같은 증상이면 에뮬레이터/LayeredFS 결함이다. 예: Eden의
+     LayeredFS RomFS 재구성은 경로 해시를 signed char로 계산해 비ASCII(일본어 등) 이름 파일을 못 찾는다
+     (`fsmitm_romfsbuild.cpp`) → 덮어쓴 파일이 든 디렉터리의 그런 파일이 사라져 처음 쓰이는 지점에서 멈춘다. 이 경우
+     번역 결함으로 기록하지 말고 런타임 환경 제한으로 분리하며, 확인은 Ryubing이나 실기로 한다.
    - **판정 보고에 범위를 나눠 적는다**: 런타임으로 실제 본 화면과 정적 검증만 한 화면(갤러리·엔딩·도달 못 한 화면 등)을
      따로 나열한다. 정적만 본 화면을 런타임 PASS로 쓰지 않는다.
 10. **상태 기록**: `QA_REPORT.md`, `50_test/TEST_LOG.md`, build/test manifest에

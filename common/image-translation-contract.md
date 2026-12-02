@@ -162,6 +162,12 @@ selected_attempt=null 및 정확히 두 rejected builtin attempts를 연결한�
 각 실패 prompt의 reference/source_text/korean_text를 조판 문구와 대조하므로 과거 prompt를
 사후 수정할 필요가 없다. typeset를 imagegen schema 3–5나 user-supplied로 위장하지 않는다.
 
+예외: imagegen 대상이 아닌 평범한 라벨 조판 행은 `typesetting.imagegen_eligible=false`와 비어 있지 않은
+`typesetting.eligibility_reason`(technique=direct-typesetting)을 기록하면 실패 호출 없이(attempts 0–2개,
+있으면 모두 rejected·selected_attempt=null) 통과한다. 실제로 호출한 적이 있으면 그 호출을 빼지 않으며,
+prior history에 고정된 호출을 누락하면 실패한다. 이 표시는 imagegen을 주장하는 행(schema 3–5)의 provenance를
+완화하지 않고, 폰트·마스크·시각 QA·왕복·보호 RGBA 등 아래 증거는 그대로 요구한다.
+
 typesetting 객체의 필수 증거:
 
 - technique: direct-typesetting 또는 compositing; source_text/korean_text는 실제 문구.

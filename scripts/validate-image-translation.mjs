@@ -164,6 +164,10 @@ function isSamePhysicalFile(left, right) {
     && left.stat.dev === right.stat.dev && left.stat.ino === right.stat.ino;
 }
 
+function labelTypeset(receipt) {
+  return receipt?.typesetting?.imagegen_eligible === false;
+}
+
 async function validateAgentAttempts(receipt, row, projectRoot, projectRealRoot, protectedEntries, issues, override = null, typesetFallback = false) {
   exactReceiptField(receipt, 'execution_surface', typesetFallback ? 'project-local-typeset' : 'chatgpt-built-in', row, issues);
   exactReceiptField(receipt, 'candidate_policy', override ? IMAGE_OVERRIDE_POLICY : 'best-of-3-fail-closed', row, issues);
@@ -178,7 +182,10 @@ async function validateAgentAttempts(receipt, row, projectRoot, projectRealRoot,
     issues.push(`line ${row.__line}: receipt attempts must be an array`);
     return null;
   }
-  const minAttempts = typesetFallback ? 2 : (override ? 1 : 3);
+  // A plain label typeset row (typesetting.imagegen_eligible === false) is typeset directly and needs no failed
+  // imagegen calls; any calls that did happen are still listed, rejected and checked against the prior history.
+  const labelOnly = typesetFallback && labelTypeset(receipt);
+  const minAttempts = typesetFallback ? (labelOnly ? 0 : 2) : (override ? 1 : 3);
   const maxAttempts = override ? 2 : 4;
   if (receipt.attempts.length < minAttempts || receipt.attempts.length > maxAttempts) {
     issues.push(`line ${row.__line}: receipt must contain ${override ? minAttempts + ' to ' + maxAttempts : '3 or 4'} independent imagegen attempts`);

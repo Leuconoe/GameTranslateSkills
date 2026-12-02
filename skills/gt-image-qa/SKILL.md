@@ -27,6 +27,9 @@ RGBA exact, 원본 느낌, alpha/canvas/atlas, 네이티브 왕복과 실제 화
 한 항목이라도 입증되지 않으면 합격 또는 release-ready로 승격하지 않는다.
 PROJECT의 image_generation_override 경로·SHA와 exact key/source SHA scope가 검증된 경우에만
 validator의 1~2회 imagegen 또는 별도 schema 6 typeset 분기를 사용한다. 기본 min3는 유지한다.
+imagegen 대상이 아닌 평범한 라벨 조판은 receipt `typesetting.imagegen_eligible=false` + `eligibility_reason`으로
+실패 호출 없이 통과한다(`qa_ready_with_exception`로 남기지 않는다). 로고·장식 글자 등 imagegen 대상 행은 기존
+2회 실패 규칙 그대로다.
 `image_scope=N/A`이면 가짜 행을 만들지 않고 `image_status=skipped`로 기록한다.
 
 ## 절차

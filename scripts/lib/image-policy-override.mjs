@@ -340,6 +340,10 @@ export async function validateTypesetReceipt(receipt, row, policy, evidence, ctx
       || !nonempty(spec.renderer?.name) || !nonempty(spec.renderer?.version)
       || !object(spec.renderer?.settings) || !Object.keys(spec.renderer.settings).length
       || row.tool !== spec.renderer.name) fail('actual technique/text/renderer/settings required');
+  if ('imagegen_eligible' in spec && (typeof spec.imagegen_eligible !== 'boolean'
+      || (!spec.imagegen_eligible && (spec.technique !== 'direct-typesetting' || !nonempty(spec.eligibility_reason))))) {
+    fail('imagegen_eligible=false (plain label) requires direct-typesetting and a non-empty eligibility_reason');
+  }
 
   const font = await ctx.evidence(spec.font?.path, spec.font?.sha256, 'font');
   if (font && !font.buffer.length) fail('empty font');

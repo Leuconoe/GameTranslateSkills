@@ -244,6 +244,19 @@ test('image policy override: synthetic positive and negative authorization/prove
   await check(t,'typeset generation errors retain failed invocation evidence',{override:true,typeset:true},async f=>{
     for(const a of f.receipt.attempts){a.generation_status='failed';a.failure_kind='generation-error';a.output_path=a.output_sha256='N/A';await f.invoke(a);}
   });
+  const labelOnly=(f,reason='plain UI label, not imagegen-eligible')=>{
+    f.receipt.attempts=[];Object.assign(f.receipt.typesetting,{imagegen_eligible:false,eligibility_reason:reason});
+  };
+  await check(t,'plain label typeset passes without imagegen attempts',{override:true,typeset:true},async f=>{labelOnly(f);});
+  await check(t,'plain label typeset requires an eligibility reason',{override:true,typeset:true},async f=>{labelOnly(f,'');},/eligibility_reason/);
+  await check(t,'plain label typeset must be direct typesetting',{override:true,typeset:true},async f=>{labelOnly(f);f.receipt.typesetting.technique='compositing';},/eligibility_reason/);
+  await check(t,'imagegen-eligible typeset still needs two failed calls',{override:true,typeset:true},async f=>{labelOnly(f);f.receipt.typesetting.imagegen_eligible=true;},/2 to 2 independent/);
+  await check(t,'plain label typeset cannot omit a pinned prior call',{override:true,typeset:true},async f=>{
+    await f.freezeHistory([f.receipt.attempts[0]]);await f.writePolicy();labelOnly(f);
+  },/pinned prior call omitted/);
+  await check(t,'label flag cannot carry an imagegen row',{override:true},async f=>{
+    f.receipt.typesetting={imagegen_eligible:false,eligibility_reason:'plain UI label'};
+  },/must not impersonate/);
   await check(t,'no PROJECT policy refuses typeset',{override:true,typeset:true},async f=>{await f.put('PROJECT.md',Buffer.from('title_id: SYNTHETIC-ONLY\n'));},/requires exact project override|scope\/pin/);
   await check(t,'missing user directive refuses override',{override:true},async f=>{f.policy.user_instruction.path=image+'policies/missing.json';await f.writePolicy();},/user instruction/);
   await check(t,'other project rejected',{override:true},async f=>{f.policy.project_root=path.join(f.temp,'other-project');await f.writePolicy();},/title\/project identity/);

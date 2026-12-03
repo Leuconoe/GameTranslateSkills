@@ -29,8 +29,9 @@
                                  (speaker/name/chara kinds -> name); a row whose notes carry `xclass` opts in to any class
   check     [--width N] [--ws-strict] [--charset ksx1001]
                                  validate every out/*.tsv row (tokens, line breaks, brackets, JP residue, line width);
-                                 ruby markup may (and in Korean must) be dropped: <ruby=..>..</ruby> {ruby:base|..}
-                                 [ruby=..]..[/ruby] @rbase@reading@
+                                 ruby markup (<ruby=..>..</ruby> {ruby:base|..} [ruby=..]..[/ruby] @rbase@reading@):
+                                 drop reading-gloss ruby; Korean may keep a source ruby only when base and ruby differ
+                                 (flags: ruby without source ruby, ruby same as base, kana left in a ruby reading)
                                  --width counts East-Asian wide chars (kana/kanji/Hangul/full-width) as 2 cells, so
                                  "N full-width chars per line" = --width 2N (e.g. 23 -> 46). Per line the limit is
                                  max(N, that source line's own width). ALWAYS pass --adapter for check/merge/
@@ -296,8 +297,36 @@ def balanced(s, o, c):
 
 
 def unruby(s):
-    """drop ruby markup, keep the base text (no ruby in Korean)."""
+    """drop ruby markup, keep the base text."""
     return RUBY.sub(lambda m: m.group(1) or m.group(2) or m.group(3) or m.group(4) or m.group(5) or '', s)
+
+
+# Korean keeps a ruby only when base and ruby say different things (e.g. 本気/マジ); reading-gloss ruby is dropped.
+RUBY_BR = re.compile(r'\{ruby:([^{}|:]*)[|:]([^{}]*)\}|@r([^@]*)@([^@]*)@|#Ruby\[([^,\]]*),([^\]]*)\]'
+                     r"|\[([^\x00-\x7f\[\]'\n]+)'([^\x00-\x7f\[\]'\n]+)\]"
+                     r'|<ruby=(?P<r1>[^<>]*)>(?P<b1>[^<>]*)</ruby>|\[ruby=(?P<r2>[^\[\]]*)\](?P<b2>[^\[\]]*)\[/ruby\]')
+RUBY_READ = re.compile(r'<ruby=([^<>]*)>|\[ruby=([^\[\]]*)\]|#R\(([^()]*)\)|\[ruby text="([^"\]\n]*)"\]')
+RUBY_CLOSE = re.compile(r'</ruby>|\[/ruby\]|\[ch text=')
+KANA = re.compile(r'[぀-ヿ]')
+
+
+def ruby_errs(ja, ko):
+    groups = lambda s: sum(1 for m in RUBY.finditer(s) if not RUBY_CLOSE.match(m.group()))
+    if not groups(ko):
+        return []
+    errs = [] if groups(ko) <= groups(ja) else [f'ruby in Korean without source ruby {[m.group() for m in RUBY.finditer(ko)][:2]}']
+    reads = []
+    for m in RUBY_BR.finditer(ko):
+        d = m.groupdict()
+        g = [d['b1'], d['r1']] if d['r1'] is not None else [d['b2'], d['r2']] if d['r2'] is not None \
+            else [x for x in m.groups() if x is not None]
+        if g[0].strip() == g[1].strip():
+            errs.append(f'ruby same as base {m.group()!r} (drop reading-gloss ruby)')
+        reads.append(g[1])
+    reads += [x for m in RUBY_READ.finditer(RUBY_BR.sub('', ko)) for x in m.groups() if x is not None]
+    if any(KANA.search(r) for r in reads):
+        errs.append('untranslated ruby reading (drop reading-gloss ruby)')
+    return errs
 
 
 def check_row(ja, ko, kd='', maxw=0, tok=None):
@@ -306,7 +335,7 @@ def check_row(ja, ko, kd='', maxw=0, tok=None):
         return ['empty']
     if re.search(r'[\t\r\n]', ko):
         return ['control char']
-    errs = [f'ruby in Korean {[m.group() for m in RUBY.finditer(ko)][:2]}'] if RUBY.search(ko) else []
+    errs = ruby_errs(ja, ko)
     ja0, ko0 = ja, ko
     # Japanese-bearing {key}/#tag spans present verbatim in both sides are runtime keys, not JP residue; tokens stay
     keep = {m.group() for m in VERBATIM.finditer(ja) if JP.search(m.group()) and not tok.fullmatch(m.group())} & \
@@ -1337,10 +1366,12 @@ def selftest():
     assert check_row('五十鈴 六郎（いすず りくろう）氏', '이스즈 리쿠로 씨') == []  # spaced full-name gloss
     assert check_row('「慎之介」（しんのすけ）', '「신노스케」') == []          # gloss after a quoted name
     assert check_row('#R(れん,びん)憐憫か（笑）', '연민인가（웃음）') == []      # rrlib ruby dropped in Korean
-    assert check_row('#R(はら)孕んで', '#R(배)임신해서') != []              # ruby left in Korean
+    assert check_row('#R(はら)孕んで', '#R(はら)임신해서') != []            # untranslated reading-gloss ruby left
+    assert check_row('孕んで', '#R(배)임신해서') != []                     # Korean ruby without source ruby
     assert check_row('（#Ruby[橙華,とうか]の会）', '（등화회）') == []        # Otomate ruby dropped in Korean
     assert check_row('#Ruby[橙華,とうか]', '#Ruby[등화,등화]') != []        # Otomate ruby left in Korean
-    assert check_row("[本気'マジ]だ", '진심이다') == [] and check_row("[本気'マジ]", "[진심'마지]") != []  # [base'reading]
+    assert check_row("[本気'マジ]だ", '진심이다') == [] and check_row("[本気'マジ]", "[진심'진짜]") == []  # different-content ruby may stay
+    assert check_row("[本気'マジ]", "[진심'진심]") != [] and check_row("[本気'マジ]", "[진심'マジ]") != []  # same / untranslated
     assert check_row('ＹＯ[ruby text="Ｉ　ＬＩＫＥ"][ch text="Ｕが好き"]だ', 'ＹＯＵ가 좋아') == []  # KAG ruby/ch tags
     assert unruby("[eval exp='f.a']") == "[eval exp='f.a']"               # ASCII command with a quote is not ruby
     assert check_row('「あ」と『い』', '“가”와 ‘나’') == []
@@ -1353,7 +1384,9 @@ def selftest():
                '[ruby=かんじ]漢字[/ruby]を<b>読む</b>', '@r漢字@かんじ@を<b>読む</b>'):
         assert check_row(ja, '한자를 <b>읽는다</b>') == [], ja
         assert check_row(ja, '한자를 읽는다') != [] and check_row(ja, '<b>한자를</b> 읽는다<b>') != []
-    assert any('ruby in Korean' in e for e in check_row('<ruby=かん>漢</ruby>', '<ruby=한>한</ruby>'))
+    assert any('ruby same as base' in e for e in check_row('<ruby=かん>漢</ruby>', '<ruby=한>한</ruby>'))
+    assert check_row('<ruby=そら>宇宙</ruby>', '<ruby=하늘>우주</ruby>') == []          # different-content ruby kept
+    assert any('without source ruby' in e for e in check_row('漢', '<ruby=한>한자</ruby>'))
     assert check_row('<ruby=a>b</ruby><b>x</b><i>y</i>', '<i>y</i><b>x</b>') != []
     # splitter: no split on ！？。 inside brackets, also when the bracket opened before a break/tag
     assert split_sent('→」「はいチーズ！スタンプ」を。次') == ['→」「はいチーズ！スタンプ」を。', '次']

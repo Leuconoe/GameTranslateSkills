@@ -127,11 +127,12 @@ description: "Text branch translation after text analysis: batch-translate extra
   `briefs/translate-continue.md`)로 읽는다. 타이틀별 slice 스크립트 사본은 폐기됐다.
 - **한 단어 문장 누락**: 기본 export의 ID 규칙은 `Sun.` `Liar.` `Well...`처럼 마침표로 끝나는 한 단어 문장을 ID로 보고
   건너뛴다(병합 시 `keep_source;nontrans`). 기본 출력과 export 줄 번호는 바뀌지 않는다.
-  - **진행 중·병합 끝난 프로젝트**: `bulk_tool.py skipped -p <dir>`(읽기 전용)가 건너뛴 행 중 문장으로 보이는 행
-    (한 단어+문장부호, 전각 라틴·키릴 문자 등)을 `n<TAB>id<TAB>status<TAB>source`로 보여 준다. 목록은 후보다:
-    개발용 자리표시자·외국어 대사·사용자 이름은 원문 유지로 판단한다. `new` 행은 파트에 `n<TAB>ko`로 답하고(원문 유지는
+  - **진행 중·병합 끝난 프로젝트**: `bulk_tool.py skipped -p <dir>`(읽기 전용)가 건너뛴 행 중 글로 보이는 행을
+    `n<TAB>id<TAB>status<TAB>kind<TAB>source`로 보여 준다. `sentence`(한 단어+문장부호, 전각 포함)가 실제 누락이고,
+    `letters`(전각 라틴 라벨 `ＯＮ`, 키릴 문자 등)는 원래 원문 유지로 둔 행이라 참고만 한다. 목록은 후보다:
+    개발용 자리표시자·외국어 대사·회사명·사용자 이름은 원문 유지로 판단한다. `new` 행은 파트에 `n<TAB>ko`로 답하고(원문 유지는
     줄을 빼고, `<KEEP>`은 거부된다), 병합된 행은 `review-apply`(`id<TAB>ko<TAB>category`)로 고친다.
-  - **새 프로젝트**: 첫 `export`에 `--include-short-sentences`를 주면 그런 행도 번역 대상이 된다. 표식 파일
+  - **새 프로젝트**: 첫 `export`에 `--include-short-sentences`를 주면 `sentence` 행도 번역 대상이 된다. 표식 파일
     `batches/bulk/SHORT_SENTENCES`가 생겨 이후 모든 명령(dupfill·check·merge)이 같은 기준을 쓴다. export나 병합 행이
     이미 있으면 줄 번호가 바뀌므로 거부한다.
 - **수정은 n(또는 id) 키 스크립트로만** 한다. 파트·manifest에 셸 문자열 일괄 치환(PowerShell `-replace`, sed)을 쓰면

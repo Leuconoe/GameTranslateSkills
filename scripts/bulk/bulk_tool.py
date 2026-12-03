@@ -10,8 +10,9 @@
                                  The ID rule also skips one-word sentences (`Sun.` `Liar.` `Well...`). NEW projects only:
                                  --include-short-sentences makes those translatable (writes batches/bulk/SHORT_SENTENCES,
                                  which every later command honours); refused once an export or merged row exists
-  skipped                        read-only report: skipped / merged-nontrans rows that read as text (one word + sentence
-                                 punctuation, full-width Latin, Cyrillic...): `n<TAB>id<TAB>status<TAB>source` + summary.
+  skipped                        read-only report: skipped / merged-nontrans rows that read as text, kind `sentence` (one
+                                 word + sentence punctuation; what the opt-in covers) or `letters` (full-width Latin
+                                 labels, Cyrillic...): `n<TAB>id<TAB>status<TAB>kind<TAB>source` + summary.
                                  Export numbering is untouched: answer new rows as part lines n<TAB>ko (omit to keep the
                                  source; <KEEP> on them is refused), merged rows via review-apply
   next                           resume point: first export line whose n is in no out/*.tsv part yet (generated too)
@@ -130,7 +131,7 @@ KO_PUNCT = False  # --ko-punct: no `·` in Korean; paren width (（） vs ()) fo
 CHARSET = None  # 'ksx1001': legacy-encoding font remaps render only KS X 1001 Hangul
 JAMO = re.compile('[ᄀ-ᇿ㄰-㆏ꥠ-꥿ힰ-퟿ﾠ-ￜ]')
 _KS = None
-SENT = re.compile(r"^[A-Za-z]+(?:['’-][A-Za-z]+)*[.!?…]+$")
+SENT = re.compile(r"^[A-Za-z]+(?:['’-][A-Za-z]+)*[.!?…。]+$")
 SHORT_SENT = False  # natural() rows count as translatable: set by export --include-short-sentences (new projects only)
 
 
@@ -238,16 +239,20 @@ def key(r):
 
 def translatable(s):
     t = TOKEN.sub('', BR.sub('', s)).strip()
-    return (bool(LETTER.search(t)) and not IDLIKE.match(t)) or (SHORT_SENT and natural(s))
+    return (bool(LETTER.search(t)) and not IDLIKE.match(t)) or (SHORT_SENT and natural(s) == 'sentence')
 
 
 def natural(s):
-    """reads as language although the default rule calls it non-translatable: one word (inner - ' allowed, 2+ letters)
-    + sentence punctuation (`Sun.` `Liar.` `Uh-huh.` `Well...`, which IDLIKE takes for an id), or letters outside LETTER
-    (full-width Latin, Cyrillic, Greek, CJK compatibility ideographs). Hangul/jamo-only rows are already Korean."""
+    """why a row the default rule skips still reads as language, else '': 'sentence' = one word (inner - ' allowed,
+    2+ letters, full-width folded) + sentence punctuation (`Sun.` `Liar.` `Well...` `ＨＡＨＡ！`, which IDLIKE takes
+    for an id); 'letters' = letters outside LETTER (full-width Latin labels `ＯＮ`, Cyrillic, Greek...).
+    Hangul/jamo-only rows are already Korean."""
     t = TOKEN.sub('', BR.sub('', s)).strip()
-    return bool(SENT.match(t)) and len(t.rstrip('.!?…')) > 1 or \
-        any(c.isalpha() and not LETTER.match(c) and not HANGUL.match(c) and not JAMO.match(c) for c in t)
+    if SENT.match(unicodedata.normalize('NFKC', t)) and len(t.rstrip('.!?…。．！？')) > 1:
+        return 'sentence'
+    if any(c.isalpha() and not LETTER.match(c) and not HANGUL.match(c) and not JAMO.match(c) for c in t):
+        return 'letters'
+    return ''
 
 
 def held(p, rows):
@@ -435,18 +440,22 @@ def cmd_export(p, rows, a):
 
 def cmd_skipped(p, rows, a):
     """read-only: non-translatable rows (status new, or merged `nontrans` with an empty target_ko; held excluded) that
-    natural() reads as text -> `n<TAB>id<TAB>status<TAB>source` lines + a summary. Never writes."""
+    natural() reads as text -> `n<TAB>id<TAB>status<TAB>kind<TAB>source` lines + a summary. Never writes."""
     h, nt, out = held(p, rows), 0, []
     for n, r in enumerate(rows, 1):
         open_ = r['status'] == 'new' or ('nontrans' in r['notes'].split(';') and not r['target_ko'])
         if n in h or not open_ or translatable(r['ja']):
             continue
         nt += 1
-        if natural(r['ja']):
-            out.append(f"{n}\t{r['id']}\t{r['status']}\t{r['ja']}\n")
-    new = sum(l.split('\t')[2] == 'new' for l in out)
-    print(''.join(out) + f'skipped candidates {len(out)} (new {new}, merged {len(out) - new}) of {nt} non-translatable '
-          f'rows | new: part lines n<TAB>ko in out/*.tsv (omit to keep source); merged: review-apply id<TAB>ko<TAB>cat')
+        k = natural(r['ja'])
+        if k:
+            out.append((n, r['id'], r['status'], k, r['ja']))
+    c = collections.Counter(o[3] for o in out)
+    new = sum(o[2] == 'new' for o in out)
+    print(''.join('\t'.join(map(str, o)) + '\n' for o in out) +
+          f'skipped candidates {len(out)} (sentence {c["sentence"]}, letters {c["letters"]}; new {new}, merged '
+          f'{len(out) - new}) of {nt} non-translatable rows | new: part lines n<TAB>ko in out/*.tsv (omit to keep '
+          f'source); merged: review-apply id<TAB>ko<TAB>cat')
 
 
 def cmd_next(p, rows, a):
@@ -1679,7 +1688,9 @@ def selftest():
         assert [g.split('\t')[5] for g in got] == ['', '', '오카키'], got
     # skipped: one-word sentences the ID rule skips; export numbering unchanged unless a NEW project opts in
     global SHORT_SENT
-    assert all(natural(s) for s in ('Sun.', 'Liar.', 'Uh-huh.', 'Well...', 'Don’t!', 'ＯＫ', 'Привет', '<b>Prev.</b>'))
+    assert {natural(s) for s in ('Sun.', 'Liar.', 'Uh-huh.', 'Well...', 'Don’t!', '<b>Prev.</b>', 'ＨＡＨＡ！',
+                                 'Ｚｚｚ。。。')} == {'sentence'}
+    assert {natural(s) for s in ('ＯＫ', 'Привет', '「ＳＴＯＰ」')} == {'letters'}
     assert not any(natural(s) for s in ('ui_01', 'img/a.png', '38.', '...', '<3', 'A.', '한국어.', 'ㅋㅋ', 'v1.2.'))
     assert not translatable('Sun.') and translatable('Sun')
     with tempfile.TemporaryDirectory() as d:
@@ -1692,8 +1703,9 @@ def selftest():
         cmd_export(p, rows, argparse.Namespace(speaker=False))
         assert p.src.read_text(encoding='utf-8') == '1\tあ\n'
         assert said(cmd_skipped, p, rows, None).split('\n')[:3] == [
-            '2\tT2\tnew\tSun.', '5\tT5\ttranslated\tLiar.', 'skipped candidates 2 (new 1, merged 1) of 3 non-translatable '
-            'rows | new: part lines n<TAB>ko in out/*.tsv (omit to keep source); merged: review-apply id<TAB>ko<TAB>cat']
+            '2\tT2\tnew\tsentence\tSun.', '5\tT5\ttranslated\tsentence\tLiar.', 'skipped candidates 2 (sentence 2, '
+            'letters 0; new 1, merged 1) of 3 non-translatable rows | new: part lines n<TAB>ko in out/*.tsv (omit to '
+            'keep source); merged: review-apply id<TAB>ko<TAB>cat']
         w_atomic(p.out / 'P1.tsv', '1\t아\n2\t일.\n')  # a skipped row answered by n: merges without renumbering
         assert collect(p, rows)[:2] == ({1: '아', 2: '일.'}, [])
         opt = argparse.Namespace(speaker=False, include_short_sentences=True)
@@ -1708,6 +1720,7 @@ def selftest():
         p.src.unlink()
         said(cmd_export, p, rows, opt)
         assert SHORT_SENT and (p.bulk / 'SHORT_SENTENCES').exists()
+        assert translatable('Sun.') and not translatable('ＯＮ')  # the opt-in covers 'sentence' only, not 'letters'
         assert p.src.read_text(encoding='utf-8') == '1\tあ\n2\tSun.\n5\tLiar.\n6\tNothing.\n'
         SHORT_SENT = False
     print('selftest ok')

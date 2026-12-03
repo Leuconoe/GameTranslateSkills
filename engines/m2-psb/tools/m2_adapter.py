@@ -197,8 +197,8 @@ def speakers(raw):
             for t in sc.get('texts') or []]
 
 
-def apply(keyname, raw, vals, spk, disp):
-    """vals {source_key: raw text}; spk/disp {name: display}; -> new raw bytes"""
+def apply(keyname, raw, vals, spk, disp, on_dlg=None):
+    """vals {source_key: raw text}; spk/disp {name: display}; on_dlg(L) after a changed dlg L[1]; -> new raw bytes"""
     if keyname.endswith('.nut.m'):
         t = nut_parse(raw)
         for k, fn, i in nut_literals(t):
@@ -228,6 +228,9 @@ def apply(keyname, raw, vals, spk, disp):
                 new = vals[f's{si}/t{ti}']
                 if len(L) > 2 and isinstance(L[2], int) and L[2] == vis_len(L[1]):
                     L[2] = vis_len(new)
+                if on_dlg and new != L[1]:  # unchanged lines keep every field byte-exact
+                    L[1] = new
+                    on_dlg(L)
                 L[1] = new
             if L[0] is None and t[0] in spk:
                 L[0] = spk[t[0]]

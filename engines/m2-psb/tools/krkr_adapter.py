@@ -11,6 +11,9 @@ Sources under SRC_REL (= effective RomFS: base + update already merged by the ex
   locale/tipsindex.ini      L<line> tipsidx : last TAB field of `\\t<id>\\t<idx>\\t<title>` lines (UTF-16LE BOM, CRLF)
   locale/tipsdetail.ks      L<line> tips    : body lines (not blank / `;` comment / `*label` / `@tag`)
 Ruby: scn `[reading]base` and ks `[ruby text=..]` are not tokens here; Korean drops them (JP residue check catches them).
+scn plain copies: a line whose display text has `\\n` or ruby carries texts[j][1][0][3] (ruby -> reading, `・` dropped, an
+emphasis-only `[・]x` -> x) and [4] (ruby -> base), both without `\\n`; the save-slot summary reads them. Inject rewrites
+them from every changed dlg value (and appends them to a 3-field line whose value now needs them); no new rows/keys.
 Compiled TJS2 bytecode (`TJS2100`) UI strings are NOT covered (needs a TJS2 string-pool tool).
 """
 import re
@@ -26,6 +29,23 @@ SRC_REL = '10_extract/romfs_original'
 TOKEN = re.compile(r'<[^<>]*>|\{\d+\}|%[-+ 0-9.]*[sdfx]')  # no `[..]`: ruby brackets are dropped in Korean
 TEXTS = ('locale/tipsindex.ini', 'locale/tipsdetail.ks')
 esc, unesc = M.esc, M.unesc
+
+
+RUBY = re.compile(r'\[([^\[\]]*)\](.)')  # reading applies to the one following character
+
+
+def plain(s, reading):
+    """scn plain copy of a display string: [3] = plain(s, True), [4] = plain(s, False)"""
+    return RUBY.sub(lambda m: (m.group(1).replace('・', '') or m.group(2)) if reading else m.group(2),
+                    s.replace('\\n', ''))
+
+
+def _plain_copy(L):
+    r, b = plain(L[1], True), plain(L[1], False)
+    if len(L) >= 5:
+        L[3], L[4] = r, b
+    elif len(L) == 3 and (r, b) != (L[1], L[1]):
+        L.extend([r, b])
 
 
 def _scn(root):
@@ -75,7 +95,7 @@ def inject(rows, src_root, out_root):
         sf = f'scn/{f.name}'
         if sf in vals or spk or disp:
             raw = f.read_bytes()
-            nr = M.apply(f.name, raw, vals.get(sf, {}), spk, disp)
+            nr = M.apply(f.name, raw, vals.get(sf, {}), spk, disp, _plain_copy)
             if sf in vals or nr != raw:
                 (out / sf).parent.mkdir(parents=True, exist_ok=True)
                 (out / sf).write_bytes(nr)
@@ -134,9 +154,10 @@ def read(roots, rows):
 
 def selftest():
     scn = {'scenes': [{'title': '', 'texts': [
-        ['海斗', [[None, '[ひとみ]眸が\\n揺れる', 7]], None, 200, {}],
+        ['海斗', [[None, '[ひとみ]眸が\\n揺れる', 7, 'ひとみが揺れる', '眸が揺れる']], None, 200, {}],
         [None, [[None, '静かだ。', 4]], None, 200, {}],
-        ['凛', [['？？？', '「誰？」', 4]], None, 200, {}]],
+        ['凛', [['？？？', '「誰？」', 4]], None, 200, {}],
+        [None, [[None, '[・]す[・]べ[・]て\\n[スポ・ツ]Ｓだ', 6, 'すべてスポツだ', 'すべてＳだ']], None, 200, {}]],
         'selects': [{'text': '居酒屋って？'}]}]}
     with tempfile.TemporaryDirectory() as d:
         src, out = Path(d) / 'src', Path(d) / 'out'
@@ -152,7 +173,10 @@ def selftest():
         assert by[('scn/a.txt.scn', 's0/sel0')]['ja'] == '居酒屋って？'
         assert by[('locale/tipsindex.ini', 'L2')]['ja'] == '喫煙所' and by[('locale/tipsdetail.ks', 'L3')]['ja'] == '場所。'
         assert ('*speaker', '海斗') in by and ('*disp', '？？？') in by and ('*speaker', '凛') not in by
-        ko = {'s0/t0': '눈동자가\\\\n흔들린다', 'L2': '흡연소', 'L3': '장소.', '海斗': '카이토', '？？？': '？？？'}
+        sl = psb.PSB((src / 'scn/a.txt.scn').read_bytes()).root()['scenes'][0]['texts']
+        assert all((plain(L[1], True), plain(L[1], False)) == (L[3], L[4]) for t in sl for L in t[1] if len(L) >= 5)
+        ko = {'s0/t0': '눈동자가\\\\n흔들린다', 's0/t1': '[고요]정적이\\\\n흐른다', 'L2': '흡연소', 'L3': '장소.',
+              '海斗': '카이토', '？？？': '？？？'}
         for r in rows:
             r['value'] = ko.get(r['source_key'], r['ja'])
         assert sorted(inject(rows, src, out)) == ['locale/tipsdetail.ks', 'locale/tipsindex.ini', 'scn/a.txt.scn']
@@ -160,6 +184,9 @@ def selftest():
         assert got == [r['value'] for r in rows], got
         t = psb.PSB((out / 'scn/a.txt.scn').read_bytes()).root()['scenes'][0]['texts']
         assert t[0][0] == '海斗' and t[0][1][0][0] == '카이토' and t[1][1][0][0] is None  # id kept, display set
+        assert t[0][1][0][3:] == ['눈동자가흔들린다'] * 2  # plain copies follow the Korean line
+        assert t[1][1][0][1:] == ['[고요]정적이\\n흐른다', 10, '고요적이흐른다', '정적이흐른다']  # appended to a 3-field line
+        assert t[2][1][0][1:] == ['「誰？」', 4] and t[3][1][0] == sl[3][1][0]  # unchanged lines stay as they were
         assert (out / 'locale/tipsindex.ini').read_bytes().decode('utf-16') == 'case1\r\n\t1001\t0\t흡연소\r\n'
         for r in rows:
             r['value'] = r['ja']

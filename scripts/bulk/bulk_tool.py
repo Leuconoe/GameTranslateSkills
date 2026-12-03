@@ -4,8 +4,16 @@
   python -I bulk_tool.py <cmd> -p <title _work/TID dir> [options]
 
   extract   --adapter A [--src DIR] [--prefix ID] [--force]  adapter.extract -> translation_manifest.tsv (refuses overwrite)
-  export    [--speaker]          exports/source/bulk_source.txt: n<TAB>source (n = 1-based manifest row); first row of
-                                 each unique (name-row?, source); non-translatable rows (digits/symbols/IDs/Korean) skipped
+  export    [--speaker] [--include-short-sentences]
+                                 exports/source/bulk_source.txt: n<TAB>source (n = 1-based manifest row); first row of
+                                 each unique (name-row?, source); non-translatable rows (digits/symbols/IDs/Korean) skipped.
+                                 The ID rule also skips one-word sentences (`Sun.` `Liar.` `Well...`). NEW projects only:
+                                 --include-short-sentences makes those translatable (writes batches/bulk/SHORT_SENTENCES,
+                                 which every later command honours); refused once an export or merged row exists
+  skipped                        read-only report: skipped / merged-nontrans rows that read as text (one word + sentence
+                                 punctuation, full-width Latin, Cyrillic...): `n<TAB>id<TAB>status<TAB>source` + summary.
+                                 Export numbering is untouched: answer new rows as part lines n<TAB>ko (omit to keep the
+                                 source; <KEEP> on them is refused), merged rows via review-apply
   next                           resume point: first export line whose n is in no out/*.tsv part yet (generated too)
                                  (single worker only; parallel workers use gaps with their own range)
   gaps      [--from L|n:N] [--to L]  untranslated spans `export a-b  n x-y  (k rows)` + total. Units: `export` = line
@@ -122,6 +130,8 @@ KO_PUNCT = False  # --ko-punct: no `·` in Korean; paren width (（） vs ()) fo
 CHARSET = None  # 'ksx1001': legacy-encoding font remaps render only KS X 1001 Hangul
 JAMO = re.compile('[ᄀ-ᇿ㄰-㆏ꥠ-꥿ힰ-퟿ﾠ-ￜ]')
 _KS = None
+SENT = re.compile(r"^[A-Za-z]+(?:['’-][A-Za-z]+)*[.!?…]+$")
+SHORT_SENT = False  # natural() rows count as translatable: set by export --include-short-sentences (new projects only)
 
 
 def ksx1001():
@@ -228,7 +238,16 @@ def key(r):
 
 def translatable(s):
     t = TOKEN.sub('', BR.sub('', s)).strip()
-    return bool(LETTER.search(t)) and not IDLIKE.match(t)
+    return (bool(LETTER.search(t)) and not IDLIKE.match(t)) or (SHORT_SENT and natural(s))
+
+
+def natural(s):
+    """reads as language although the default rule calls it non-translatable: one word (inner - ' allowed, 2+ letters)
+    + sentence punctuation (`Sun.` `Liar.` `Uh-huh.` `Well...`, which IDLIKE takes for an id), or letters outside LETTER
+    (full-width Latin, Cyrillic, Greek, CJK compatibility ideographs). Hangul/jamo-only rows are already Korean."""
+    t = TOKEN.sub('', BR.sub('', s)).strip()
+    return bool(SENT.match(t)) and len(t.rstrip('.!?…')) > 1 or \
+        any(c.isalpha() and not LETTER.match(c) and not HANGUL.match(c) and not JAMO.match(c) for c in t)
 
 
 def held(p, rows):
@@ -396,6 +415,14 @@ def collect(p, rows, maxw=0, tok=None):
 
 # ---------- commands ----------
 def cmd_export(p, rows, a):
+    global SHORT_SENT
+    mark = p.bulk / 'SHORT_SENTENCES'
+    if getattr(a, 'include_short_sentences', False) and not SHORT_SENT:
+        if p.src.exists() or any(r['status'] != 'new' for r in rows):
+            sys.exit('refuse --include-short-sentences: this project already has an export or merged rows (it would '
+                     'renumber export lines); use `skipped` and answer those n in a part / review-apply')
+        w_atomic(mark, 'export --include-short-sentences: natural() rows are translatable for every command\n')
+        SHORT_SENT = True
     h, seen, lines = held(p, rows), set(), []
     for n, r in enumerate(rows, 1):
         if r['status'] == 'new' and n not in h and translatable(r['ja']) and key(r) not in seen:
@@ -404,6 +431,22 @@ def cmd_export(p, rows, a):
     w_atomic(p.src, ''.join(lines))
     skipped = sum(r['status'] == 'new' and not translatable(r['ja']) for r in rows)
     print(f'export {len(lines)} unique rows -> {p.src}; non-translatable skipped {skipped}; held {len(h)}')
+
+
+def cmd_skipped(p, rows, a):
+    """read-only: non-translatable rows (status new, or merged `nontrans` with an empty target_ko; held excluded) that
+    natural() reads as text -> `n<TAB>id<TAB>status<TAB>source` lines + a summary. Never writes."""
+    h, nt, out = held(p, rows), 0, []
+    for n, r in enumerate(rows, 1):
+        open_ = r['status'] == 'new' or ('nontrans' in r['notes'].split(';') and not r['target_ko'])
+        if n in h or not open_ or translatable(r['ja']):
+            continue
+        nt += 1
+        if natural(r['ja']):
+            out.append(f"{n}\t{r['id']}\t{r['status']}\t{r['ja']}\n")
+    new = sum(l.split('\t')[2] == 'new' for l in out)
+    print(''.join(out) + f'skipped candidates {len(out)} (new {new}, merged {len(out) - new}) of {nt} non-translatable '
+          f'rows | new: part lines n<TAB>ko in out/*.tsv (omit to keep source); merged: review-apply id<TAB>ko<TAB>cat')
 
 
 def cmd_next(p, rows, a):
@@ -1634,6 +1677,39 @@ def selftest():
         said(cmd_supp_merge, p, None, argparse.Namespace(tm=[str(p.man)], width=0))
         got = p.man.with_name('translation_manifest_merged.tsv').read_text(encoding='utf-8').split('\n')[4:7]
         assert [g.split('\t')[5] for g in got] == ['', '', '오카키'], got
+    # skipped: one-word sentences the ID rule skips; export numbering unchanged unless a NEW project opts in
+    global SHORT_SENT
+    assert all(natural(s) for s in ('Sun.', 'Liar.', 'Uh-huh.', 'Well...', 'Don’t!', 'ＯＫ', 'Привет', '<b>Prev.</b>'))
+    assert not any(natural(s) for s in ('ui_01', 'img/a.png', '38.', '...', '<3', 'A.', '한국어.', 'ㅋㅋ', 'v1.2.'))
+    assert not translatable('Sun.') and translatable('Sun')
+    with tempfile.TemporaryDirectory() as d:
+        p = Prj(d)
+        src = [('あ', '', 'new', 'dlg'), ('Sun.', '', 'new', 'ui'), ('ui_01', '', 'new', 'ui'), ('Mon.', '', 'new', 'ui'),
+               ('Liar.', '', 'translated', 'dlg;keep_source;nontrans'), ('Nothing.', '아무것도.', 'translated', 'dlg;nontrans')]
+        rows = [dict(zip(hdr, (f'T{i}', 'f', str(i), ja, '', ko, st, nt))) for i, (ja, ko, st, nt) in enumerate(src, 1)]
+        save(p, hdr, rows, False)
+        w_atomic(p.hfu, 'id\ttext\nT4\tMon.\n')
+        cmd_export(p, rows, argparse.Namespace(speaker=False))
+        assert p.src.read_text(encoding='utf-8') == '1\tあ\n'
+        assert said(cmd_skipped, p, rows, None).split('\n')[:3] == [
+            '2\tT2\tnew\tSun.', '5\tT5\ttranslated\tLiar.', 'skipped candidates 2 (new 1, merged 1) of 3 non-translatable '
+            'rows | new: part lines n<TAB>ko in out/*.tsv (omit to keep source); merged: review-apply id<TAB>ko<TAB>cat']
+        w_atomic(p.out / 'P1.tsv', '1\t아\n2\t일.\n')  # a skipped row answered by n: merges without renumbering
+        assert collect(p, rows)[:2] == ({1: '아', 2: '일.'}, [])
+        opt = argparse.Namespace(speaker=False, include_short_sentences=True)
+        try:
+            cmd_export(p, rows, opt)
+            raise AssertionError('opt-in export on a started project must refuse')
+        except SystemExit:
+            pass
+        assert not SHORT_SENT and not (p.bulk / 'SHORT_SENTENCES').exists()
+        for r in rows:
+            r['status'] = 'new'
+        p.src.unlink()
+        said(cmd_export, p, rows, opt)
+        assert SHORT_SENT and (p.bulk / 'SHORT_SENTENCES').exists()
+        assert p.src.read_text(encoding='utf-8') == '1\tあ\n2\tSun.\n5\tLiar.\n6\tNothing.\n'
+        SHORT_SENT = False
     print('selftest ok')
 
 
@@ -1668,6 +1744,8 @@ def main():
     ap.add_argument('--long', type=int, default=100)
     ap.add_argument('--short', type=int, default=60)
     ap.add_argument('--speaker', action='store_true')
+    ap.add_argument('--include-short-sentences', action='store_true',
+                    help='export (new projects only): natural() rows like `Sun.` are translatable; sticky marker file')
     ap.add_argument('--force', action='store_true')
     ap.add_argument('--all', action='store_true', help='check: print every error (default first 80)')
     ap.add_argument('--merged', action='store_true', help='inject/verify/roundtrip: read translation_manifest_merged.tsv')
@@ -1677,6 +1755,8 @@ def main():
     if a.cmd == 'selftest':
         return selftest()
     p = Prj(a.project)
+    global SHORT_SENT
+    SHORT_SENT = (p.bulk / 'SHORT_SENTENCES').exists()  # sticky once export --include-short-sentences made it
     if a.cmd == 'extract':
         return cmd_extract(p, a)
     if a.cmd == 'supp-extract':
@@ -1704,7 +1784,7 @@ def main():
           'merge': cmd_merge,
           'import-held': cmd_import_held, 'held-release': cmd_held_release, 'resume-md': cmd_resume_md, 'seg-export': cmd_seg_export,
           'seg-build': cmd_seg_build, 'tpl': cmd_tpl, 'supp-merge': cmd_supp_merge, 'check-all': cmd_check_all,
-          'review-apply': cmd_review_apply, 'unflag': cmd_unflag, 'suspect': cmd_suspect,
+          'review-apply': cmd_review_apply, 'unflag': cmd_unflag, 'suspect': cmd_suspect, 'skipped': cmd_skipped,
           'preview': cmd_preview}.get(a.cmd)
     if not fn:
         sys.exit(f'unknown command {a.cmd}')
